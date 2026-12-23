@@ -1,5 +1,5 @@
 """
-LoudStream v1.1
+LoudStream v1.2 - desktop front end
 Copyright (C) 2026 Andrea Mazzurana
 
 This program is free software: you can redistribute it and/or modify
@@ -16,35 +16,48 @@ You should have received a copy of the GNU General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 ====================
-Monitor up to 16 stereo HTTP audio streams (MP3/AAC) in parallel.
-Displays real-time waveform, LUFS short-term (~3s), stereo phase
-correlation, and frequency spectrum (20Hz-20kHz) per stream.
-
-Dependencies:
-    pip install PyQt6 pyqtgraph numpy scipy pyloudnorm av
-
-System requirements:
-    - ffplay installed and in PATH (for audio preview)
+Shows up to 16 stereo HTTP audio streams: waveform, spectrum, short-term LUFS
+and phase correlation. Decoding, alert rules and email live in the Qt-free package
+loudstream_core; this file only displays its results and passes on commands.
 
 Usage:
-    python LoudStream.py
-    Then add stream URLs from the GUI or write a CSV preset.
+    python LoudStream.py [preset]
 """
 
-import os, sys, threading, subprocess, re, csv, json, time, math, random, smtplib, urllib.parse, atexit, platform, shutil, ctypes, webbrowser, argparse, base64, ssl
+import argparse
+import atexit
+import ctypes
+import json
+import logging
+import logging.handlers
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import webbrowser
 from concurrent.futures import ThreadPoolExecutor
-from email.mime.text import MIMEText
-from email.header import Header
-import scipy.signal as sig
+from dataclasses import dataclass, replace
 from pathlib import Path
-from collections import deque
-from dataclasses import dataclass
 from typing import Dict
 
 import numpy as np
-import av
-from av.audio.resampler import AudioResampler
 import pyqtgraph as pg
+
+from loudstream_core import __version__
+from loudstream_core.alerts import Problem, State
+from loudstream_core.monitor import Monitor, fill_template, smtp_config
+from loudstream_core.notifier import Notifier, SmtpConfig, deliver, describe_error, split_recipients
+from loudstream_core.presets import MAX_STREAMS, PresetStream, is_valid_stream_url, load_preset, save_preset
+from loudstream_core.settings import SECURITY_MODES, Settings, SettingsStore, migrate_v11, user_data_dir
+from loudstream_core.store import AlertStore
+from loudstream_core.stream_worker import WAVEFORM_HISTORY, DisplayData
+
+log = logging.getLogger("loudstream")
 
 # Disable antialiasing globally for performance
 pg.setConfigOptions(antialias=False)
@@ -116,7 +129,7 @@ if IS_WINDOWS:
             _win_job = _job_handle
 
     except Exception as _e:
-        print(f"[Job Object] Not available: {_e}")
+        log.warning("Windows Job Object not available: %s", _e)
         _win_job = None
 
 
@@ -132,7 +145,6 @@ def _assign_to_job(proc: "subprocess.Popen"):
     except Exception:
         pass
 
-
 # ── Base Directory & OS Helpers ─────────────────────────────────────────────
 if getattr(sys, 'frozen', False):
     _BASE_DIR = Path(sys.executable).parent
@@ -140,44 +152,31 @@ else:
     _BASE_DIR = Path(__file__).parent
 
 
-def _is_dir_writable(directory: Path) -> bool:
-    """Return True if directory exists (or can be created) and is writable by the current user."""
+def _setup_logging(data_dir: Path):
+    """Log to a rotating file, and make sure an unexpected error is recorded instead of fatal."""
+    handlers = []
     try:
-        directory.mkdir(parents=True, exist_ok=True)
-        probe = directory / f".write_test_{os.getpid()}"
-        with open(probe, "w", encoding="utf-8") as f:
-            f.write("ok")
-        probe.unlink(missing_ok=True)
-        return True
-    except Exception:
-        return False
-
-
-def _setup_frozen_logging():
-    """Redirect stdout/stderr to a log file when running as a windowless frozen executable."""
-    if not getattr(sys, 'frozen', False):
-        return
-    log_dir = _BASE_DIR / "logs"
-    if not _is_dir_writable(log_dir):
-        local_app_data = Path(os.environ.get("LOCALAPPDATA", Path.home()))
-        log_dir = local_app_data / "LoudStream" / "logs"
-        try:
-            log_dir.mkdir(parents=True, exist_ok=True)
-        except Exception:
-            return
-    log_file = log_dir / "loudstream.log"
-    try:
-        if log_file.exists() and log_file.stat().st_size > 2 * 1024 * 1024:
-            old_file = log_dir / "loudstream.log.old"
-            os.replace(log_file, old_file)
-        stream = open(log_file, "a", encoding="utf-8", buffering=1)
-        sys.stdout = stream
-        sys.stderr = stream
-    except Exception:
+        (data_dir / "logs").mkdir(parents=True, exist_ok=True)
+        handlers.append(logging.handlers.RotatingFileHandler(
+            data_dir / "logs" / "loudstream.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8"))
+    except OSError:
         pass
+    if sys.stderr is not None:  # None in the windowed Windows executable
+        handlers.append(logging.StreamHandler())
+    logging.basicConfig(level=logging.INFO, handlers=handlers or [logging.NullHandler()],
+                        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
 
-
-_setup_frozen_logging()
+    # Without its own excepthook PyQt6 aborts the whole program, and with it all monitoring,
+    # on any exception raised in a slot.
+    def _hook(kind, value, trace):
+        if issubclass(kind, KeyboardInterrupt):
+            sys.__excepthook__(kind, value, trace)
+        else:
+            log.critical("Unexpected error", exc_info=(kind, value, trace))
+    sys.excepthook = _hook
+    threading.excepthook = lambda a: log.critical(
+        "Unexpected error in thread %s", a.thread.name if a.thread else "?",
+        exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
 
 
 def _find_binary(name: str) -> str | None:
@@ -188,8 +187,7 @@ def _find_binary(name: str) -> str | None:
         return str(bundled)
     return shutil.which(name)
 
-
-# ── Bounded Background Executor (DoS mitigation) ───────────────────────────
+# ── Background Executor (player cleanup, SMTP test) ─────────────────────────
 _BG_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="LoudStreamWorker")
 
 def _shutdown_bg_executor():
@@ -201,422 +199,10 @@ def _shutdown_bg_executor():
 atexit.register(_shutdown_bg_executor)
 
 
-# ── Input & Data Sanitization Helpers ───────────────────────────────────────
-def _is_valid_stream_url(url: str) -> bool:
-    """Validate that stream URL has an allowed scheme (http/https) and valid netloc."""
-    if not url or not isinstance(url, str):
-        return False
-    u = url.strip()
-    if any(c in u for c in ('\r', '\n', '\t', '\0')):
-        return False
-    try:
-        parsed = urllib.parse.urlparse(u)
-        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
-    except Exception:
-        return False
+_WAVEFORM_X = np.arange(WAVEFORM_HISTORY, dtype=np.float32)  # shared X-axis
 
-
-def _sanitize_csv_cell(val: str) -> str:
-    """Neutralize potential CSV formula injection characters (=, +, -, @, tab, cr)."""
-    s = str(val).strip() if val is not None else ""
-    if s and s[0] in ('=', '+', '-', '@', '\t', '\r'):
-        return f"'{s}"
-    return s
-
-
-# ── Credential Security (DPAPI on Windows, keyring / strict chmod fallback) ──
-def _encrypt_secret(plaintext: str) -> str:
-    """Encrypt a secret string using platform secure storage (DPAPI on Windows, keyring if available)."""
-    if not plaintext:
-        return ""
-    if IS_WINDOWS:
-        try:
-            import ctypes.wintypes as _wt
-            class _DATA_BLOB(ctypes.Structure):
-                _fields_ = [("cbData", _wt.DWORD), ("pbData", ctypes.POINTER(ctypes.c_byte))]
-            b_data = plaintext.encode("utf-8")
-            blob_in = _DATA_BLOB(len(b_data), ctypes.cast(ctypes.create_string_buffer(b_data), ctypes.POINTER(ctypes.c_byte)))
-            blob_out = _DATA_BLOB()
-            if ctypes.windll.crypt32.CryptProtectData(ctypes.byref(blob_in), "LoudStream SMTP", None, None, None, 0, ctypes.byref(blob_out)):
-                encrypted_bytes = bytes(ctypes.cast(blob_out.pbData, ctypes.POINTER(ctypes.c_byte * blob_out.cbData)).contents)
-                ctypes.windll.kernel32.LocalFree(blob_out.pbData)
-                return "dpapi:" + base64.b64encode(encrypted_bytes).decode("ascii")
-        except Exception as e:
-            print(f"[Security] Windows DPAPI protect failed: {e}")
-    try:
-        import keyring
-        keyring.set_password("LoudStream", "smtp_pass", plaintext)
-        return "keyring:stored"
-    except Exception:
-        pass
-    return plaintext
-
-
-def _decrypt_secret(cipher_or_plain: str) -> str:
-    """Decrypt a secret string or load from platform secure storage."""
-    env_pass = os.environ.get("LOUDSTREAM_SMTP_PASS")
-    if env_pass is not None:
-        return env_pass
-    if not cipher_or_plain:
-        return ""
-    if cipher_or_plain.startswith("dpapi:") and IS_WINDOWS:
-        try:
-            import ctypes.wintypes as _wt
-            class _DATA_BLOB(ctypes.Structure):
-                _fields_ = [("cbData", _wt.DWORD), ("pbData", ctypes.POINTER(ctypes.c_byte))]
-            raw = base64.b64decode(cipher_or_plain[6:])
-            blob_in = _DATA_BLOB(len(raw), ctypes.cast(ctypes.create_string_buffer(raw), ctypes.POINTER(ctypes.c_byte)))
-            blob_out = _DATA_BLOB()
-            if ctypes.windll.crypt32.CryptUnprotectData(ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)):
-                decrypted_bytes = bytes(ctypes.cast(blob_out.pbData, ctypes.POINTER(ctypes.c_byte * blob_out.cbData)).contents)
-                ctypes.windll.kernel32.LocalFree(blob_out.pbData)
-                return decrypted_bytes.decode("utf-8")
-        except Exception as e:
-            print(f"[Security] Windows DPAPI unprotect failed: {e}")
-            return ""
-    if cipher_or_plain == "keyring:stored":
-        try:
-            import keyring
-            return keyring.get_password("LoudStream", "smtp_pass") or ""
-        except Exception:
-            return ""
-    return cipher_or_plain
-
-
-class _SafeFormatDict(dict):
-    def __missing__(self, key: str) -> str:
-        return "{" + key + "}"
-
-
-def _safe_format(template: str, **kwargs) -> str:
-    """Safely format a user-editable template without raising KeyError or ValueError."""
-    try:
-        return template.format_map(_SafeFormatDict(kwargs))
-    except Exception:
-        result = template
-        for k, v in kwargs.items():
-            result = result.replace("{" + k + "}", str(v))
-        return result
-
-
-# ── Constants ───────────────────────────────────────────────────────────────
-# References:
-#   - ITU-R BS.1770-4: LUFS metering
-#   - EBU R128 / Tech 3341: Loudness metering for broadcast
-
-# UI and metering constants
-WAVEFORM_HISTORY = 2048       # samples in waveform display
-_WAVEFORM_X = np.arange(WAVEFORM_HISTORY, dtype=np.float32)  # shared X-axis (avoids per-frame allocation)
-LUFS_SHORTTERM_SEC = 3.0      # 3 seconds - Short-term loudness
-SPECTRUM_UPDATE_INTERVAL = 0.20  # seconds between spectrum FFT updates (5 fps)
-LUFS_UPDATE_INTERVAL     = 0.50  # seconds between LUFS computations (2 per sec)
-
-# ── Current Configuration ───────────────────────────────────────────────────
-class StreamConfig:
-    """Global configuration — all parameters editable from the Options dialog."""
-    def __init__(self):
-        # ── stream probing parameters ──
-        self.probesize        = 150000   # bytes: 8000–200000 (150KB for reliable codec probing)
-        self.analyzeduration  = 1000000  # µs: 200000–3000000
-
-        # ── display parameters ──
-        self.refresh_ms       = 100      # ms between UI refreshes (10 FPS)
-        self.waveform_smooth  = 4        # waveform decimation: 1=max detail, 16=very smooth
-
-        # ── email manual template ──
-        self.email_subject    = "[LoudStream] Issue with stream: {stream_name}"
-        self.email_body       = "Stream URL: {stream_url}\nStream Name: {stream_name}\n\nIssue description:\n"
-
-        # ── Automated Silence & Stream-Down Alerts (SMTP) ──
-        self.silence_alerts_enabled = True
-        self.silence_threshold_lufs = -40.0  # LUFS threshold below which audio is considered silent (-40 dBFS)
-        self.silence_alert_mins    = 10.0   # minutes before sending alert
-        self.alert_cooldown_mins   = 60.0   # minutes before repeating alert for same stream
-        self.global_alert_email    = ""     # recipient email address for alerts
-        
-        self.smtp_enabled          = False
-        self.smtp_host             = ""
-        self.smtp_port             = 465
-        self.smtp_user             = ""
-        self.smtp_pass             = ""
-        self.smtp_tls              = True
-        
-        self.alert_subject         = "[LoudStream ALERT] Stream DOWN / SILENT: {stream_name}"
-        self.alert_body            = "Stream Alert Notification\n\nStream Name: {stream_name}\nStream URL: {stream_url}\nReason: {reason}\nDown Duration: {down_duration}\nTime: {time}\n"
-        self.recovery_subject      = "[LoudStream RECOVERY] Stream RECOVERED: {stream_name}"
-        self.recovery_body         = "Stream Recovery Notification\n\nStream Name: {stream_name}\nStream URL: {stream_url}\nStatus: Live & Audio Restored\nTime: {time}\n"
-
-    @property
-    def fps(self) -> float:
-        return 1000 / self.refresh_ms
-
-
-# Global config instance
-CONFIG = StreamConfig()
-
-
-# ── Customization directory (presets, standards, email template) ────────────
-def _find_bundled_customization_dir() -> Path:
-    """Locate the read-only bundled customization directory across source, installed, or frozen setups."""
-    candidates = [_BASE_DIR / "customization"]
-    if getattr(sys, 'frozen', False):
-        if hasattr(sys, '_MEIPASS'):
-            candidates.append(Path(sys._MEIPASS) / "customization")
-        candidates.append(_BASE_DIR / "_internal" / "customization")
-    for c in candidates:
-        if c.exists():
-            return c
-    return _BASE_DIR / "customization"
-
-_BUNDLED_CUSTOMIZATION_DIR = _find_bundled_customization_dir()
-
-
-def _resolve_customization_dir() -> Path:
-    """Return writable customization directory (with %LOCALAPPDATA% fallback on locked Windows installs)."""
-    if _is_dir_writable(_BUNDLED_CUSTOMIZATION_DIR):
-        return _BUNDLED_CUSTOMIZATION_DIR
-    if IS_WINDOWS:
-        fallback = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "LoudStream" / "customization"
-    else:
-        fallback = Path.home() / ".config" / "LoudStream" / "customization"
-    try:
-        fallback.mkdir(parents=True, exist_ok=True)
-        # Seed defaults from bundled customization dir on first run if present
-        if _BUNDLED_CUSTOMIZATION_DIR.exists() and not any(fallback.iterdir()):
-            shutil.copytree(_BUNDLED_CUSTOMIZATION_DIR, fallback, dirs_exist_ok=True)
-        return fallback
-    except Exception:
-        return _BUNDLED_CUSTOMIZATION_DIR
-
-
-_CUSTOMIZATION_DIR = _resolve_customization_dir()
-
-
-# ── Email template & alert persistence ───────────────────────────────────────────────
-# Two-file settings pattern:
-#   email_template.default.json  — factory defaults, shipped with the app, NEVER written by the app
-#   email_template.json          — user file, created on first Apply, always loaded in preference
-_EMAIL_TEMPLATE_DEFAULT = (
-    _CUSTOMIZATION_DIR / "email_template.default.json"
-    if (_CUSTOMIZATION_DIR / "email_template.default.json").exists()
-    else _BUNDLED_CUSTOMIZATION_DIR / "email_template.default.json"
-)
-_EMAIL_TEMPLATE_USER    = _CUSTOMIZATION_DIR / "email_template.json"
-
-def _apply_template_data(data: dict):
-    """Apply a parsed settings dict onto CONFIG."""
-    CONFIG.email_subject          = data.get("subject",                  CONFIG.email_subject)
-    CONFIG.email_body             = data.get("body",                     CONFIG.email_body)
-    CONFIG.silence_alerts_enabled = data.get("silence_alerts_enabled",   CONFIG.silence_alerts_enabled)
-    CONFIG.silence_threshold_lufs = float(data.get("silence_threshold_lufs", CONFIG.silence_threshold_lufs))
-    CONFIG.silence_alert_mins     = float(data.get("silence_alert_mins",     CONFIG.silence_alert_mins))
-    CONFIG.alert_cooldown_mins    = float(data.get("alert_cooldown_mins",    CONFIG.alert_cooldown_mins))
-    CONFIG.global_alert_email     = data.get("global_alert_email",       CONFIG.global_alert_email)
-    CONFIG.smtp_enabled           = data.get("smtp_enabled",             CONFIG.smtp_enabled)
-    CONFIG.smtp_host              = data.get("smtp_host",                CONFIG.smtp_host)
-    CONFIG.smtp_port              = int(data.get("smtp_port",            CONFIG.smtp_port))
-    CONFIG.smtp_user              = data.get("smtp_user",                CONFIG.smtp_user)
-    raw_pass                      = data.get("smtp_pass",                CONFIG.smtp_pass)
-    CONFIG.smtp_pass              = _decrypt_secret(raw_pass)
-    CONFIG.smtp_tls               = data.get("smtp_tls",                 CONFIG.smtp_tls)
-    CONFIG.alert_subject          = data.get("alert_subject",            CONFIG.alert_subject)
-    CONFIG.alert_body             = data.get("alert_body",               CONFIG.alert_body)
-    CONFIG.recovery_subject       = data.get("recovery_subject",         CONFIG.recovery_subject)
-    CONFIG.recovery_body          = data.get("recovery_body",            CONFIG.recovery_body)
-
-def _load_email_template():
-    """Load settings. Priority: user file → default file → hard-coded defaults."""
-    # 1. Try loading the default file first (base layer)
-    if _EMAIL_TEMPLATE_DEFAULT.exists():
-        try:
-            with open(_EMAIL_TEMPLATE_DEFAULT, "r", encoding="utf-8") as f:
-                _apply_template_data(json.load(f))
-            print(f"[Settings] Default loaded from {_EMAIL_TEMPLATE_DEFAULT}")
-        except Exception as e:
-            print(f"[Settings] Could not load default file: {e}")
-
-    # 2. Apply user file on top (overrides defaults)
-    if _EMAIL_TEMPLATE_USER.exists():
-        try:
-            with open(_EMAIL_TEMPLATE_USER, "r", encoding="utf-8") as f:
-                _apply_template_data(json.load(f))
-            print(f"[Settings] User overrides loaded from {_EMAIL_TEMPLATE_USER}")
-        except Exception as e:
-            print(f"[Settings] Could not load user file: {e}")
-
-def _save_email_template():
-    """Save current settings to the USER file only. The default file is never modified."""
-    try:
-        _CUSTOMIZATION_DIR.mkdir(parents=True, exist_ok=True)
-        encrypted_pass = _encrypt_secret(CONFIG.smtp_pass)
-        data = {
-            "subject":                 CONFIG.email_subject,
-            "body":                    CONFIG.email_body,
-            "silence_alerts_enabled": CONFIG.silence_alerts_enabled,
-            "silence_threshold_lufs": CONFIG.silence_threshold_lufs,
-            "silence_alert_mins":     CONFIG.silence_alert_mins,
-            "alert_cooldown_mins":    CONFIG.alert_cooldown_mins,
-            "global_alert_email":     CONFIG.global_alert_email,
-            "smtp_enabled":           CONFIG.smtp_enabled,
-            "smtp_host":              CONFIG.smtp_host,
-            "smtp_port":              CONFIG.smtp_port,
-            "smtp_user":              CONFIG.smtp_user,
-            "smtp_pass":              encrypted_pass,
-            "smtp_tls":               CONFIG.smtp_tls,
-            "alert_subject":          CONFIG.alert_subject,
-            "alert_body":             CONFIG.alert_body,
-            "recovery_subject":       CONFIG.recovery_subject,
-            "recovery_body":          CONFIG.recovery_body
-        }
-        # Save with user-only permissions (0o600) to protect configuration on POSIX
-        user_file_str = str(_EMAIL_TEMPLATE_USER)
-        written = False
-        if not IS_WINDOWS:
-            try:
-                fd = os.open(user_file_str, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with open(fd, "w", encoding="utf-8") as f:
-                    json.dump(data, f, indent=2, ensure_ascii=False)
-                written = True
-            except OSError:
-                pass
-        if not written:
-            with open(_EMAIL_TEMPLATE_USER, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
-        print(f"[Settings] User settings saved to {_EMAIL_TEMPLATE_USER}")
-    except Exception as e:
-        print(f"[Settings] Could not save user file: {e}")
-
-# Load saved email template at startup
-_load_email_template()
-
-
-# ── Multi-Instance Inter-Process Alert Lock Manager ─────────────────────────
-class AlertLockManager:
-    """Inter-process file lock manager to coordinate alerts across multiple LoudStream instances."""
-    _file_path = _CUSTOMIZATION_DIR / "alerts_lock.json"
-    _lock = threading.Lock()
-
-    @classmethod
-    def _read_data(cls) -> dict:
-        if not cls._file_path.exists():
-            return {}
-        try:
-            with open(cls._file_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                return data if isinstance(data, dict) else {}
-        except Exception:
-            return {}
-
-    @classmethod
-    def _write_data(cls, data: dict):
-        try:
-            cls._file_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = cls._file_path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
-            try:
-                os.replace(tmp_path, cls._file_path)
-            except Exception:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except Exception:
-                    pass
-                with open(cls._file_path, "w", encoding="utf-8") as f:
-                    json.dump(data, f, indent=2)
-        except Exception:
-            pass
-
-    @classmethod
-    def try_acquire_alert(cls, stream_key: str, cooldown_sec: float) -> bool:
-        """Atomically checks if alert is outside cooldown and records current timestamp if so."""
-        with cls._lock:
-            data = cls._read_data()
-            now = time.time()
-            ts = data.get(stream_key, 0.0)
-            if now - ts < cooldown_sec:
-                return False
-            data[stream_key] = now
-            # Cleanup entries older than 24 hours
-            data = {k: v for k, v in data.items() if now - v < 86400}
-            cls._write_data(data)
-            return True
-
-    @classmethod
-    def clear_alert(cls, stream_key: str):
-        """Removes stream_key from shared lock file when stream recovers."""
-        with cls._lock:
-            data = cls._read_data()
-            if stream_key in data:
-                del data[stream_key]
-                cls._write_data(data)
-
-
-# ── Asynchronous Background SMTP Email Dispatcher ────────────────────────────
-_EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$")
-
-
-def send_smtp_email_async(to_email: str, subject: str, body: str, on_complete=None, smtp_config: dict | None = None):
-    """Sends an email in a bounded background executor thread via SMTP with TLS and header sanitization."""
-    def _run_smtp():
-        cfg = smtp_config or {
-            "enabled": CONFIG.smtp_enabled,
-            "host": CONFIG.smtp_host,
-            "port": CONFIG.smtp_port,
-            "user": CONFIG.smtp_user,
-            "pass": CONFIG.smtp_pass,
-            "tls": CONFIG.smtp_tls,
-        }
-        raw_parts = re.split(r'[,;]+', to_email) if to_email else []
-        clean_recipients = []
-        for r in raw_parts:
-            # Strip any CRLF to prevent header injection
-            cleaned = re.sub(r'[\r\n]+', '', r).strip()
-            if cleaned and _EMAIL_REGEX.match(cleaned):
-                if cleaned not in clean_recipients:
-                    clean_recipients.append(cleaned)
-            elif cleaned:
-                print(f"[SMTP Warning] Ignored malformed recipient email: '{cleaned}'")
-
-        if not cfg["enabled"] or not cfg["host"] or not clean_recipients:
-            err = "SMTP is disabled or Host / Destination Email is missing or invalid"
-            print(f"[SMTP Alert] Skipping dispatch: {err}")
-            if on_complete: on_complete(False, err)
-            return
-
-        try:
-            # Strip CRLF from subject to prevent header injection
-            safe_subject = re.sub(r'[\r\n]+', ' ', subject).strip()
-
-            msg = MIMEText(body, 'plain', 'utf-8')
-            msg['Subject'] = Header(safe_subject, 'utf-8')
-            clean_from = re.sub(r'[\r\n]+', '', cfg["user"]).strip() if cfg["user"] else "loudstream-alert@local"
-            msg['From'] = clean_from
-            msg['To'] = ", ".join(clean_recipients)
-
-            ssl_context = ssl.create_default_context()
-
-            if cfg["port"] == 465:
-                server = smtplib.SMTP_SSL(cfg["host"], cfg["port"], context=ssl_context, timeout=12)
-            else:
-                server = smtplib.SMTP(cfg["host"], cfg["port"], timeout=12)
-                if cfg["tls"]:
-                    server.starttls(context=ssl_context)
-                elif cfg["user"] and cfg["pass"]:
-                    print("[SMTP Warning] Transmitting SMTP credentials over unencrypted connection (TLS disabled)!")
-
-            if cfg["user"] and cfg["pass"]:
-                server.login(cfg["user"], cfg["pass"])
-
-            server.sendmail(msg['From'], clean_recipients, msg.as_string())
-            server.quit()
-            print(f"[SMTP Alert] Successfully sent alert email to {', '.join(clean_recipients)}")
-            if on_complete: on_complete(True, "Email sent successfully")
-        except Exception as e:
-            err_msg = f"SMTP error: {e}"
-            print(f"[SMTP Alert Error] {err_msg}")
-            if on_complete: on_complete(False, err_msg)
-
-    _BG_EXECUTOR.submit(_run_smtp)
+# Replaced as a whole, never modified, when options are applied
+CONFIG = Settings()
 
 
 # ── Metering Standard (LUFS / Phase Correlation coloring) ────────────────────
@@ -653,21 +239,13 @@ class MeteringStandard:
         return RED          # Out of phase — critical
 
 
+# ── Metering standards ──────────────────────────────────────────────────────
+def _bundled(*parts: str) -> Path:
+    """Locate a file shipped with the application (source tree, installed, or PyInstaller)."""
+    roots = (_BASE_DIR, _BASE_DIR / "_internal", Path(getattr(sys, "_MEIPASS", _BASE_DIR)))
+    return next((r.joinpath(*parts) for r in roots if r.joinpath(*parts).exists()), _BASE_DIR.joinpath(*parts))
 
-# ── Metering standards — smart path resolution ──────────────────────────────
-def _resolve_metering_standards_file() -> Path:
-    """Return the standards.json path from customization/metering_standards/."""
-    for candidate in (
-        _CUSTOMIZATION_DIR / "metering_standards" / "standards.json",
-        _BUNDLED_CUSTOMIZATION_DIR / "metering_standards" / "standards.json",
-        _BASE_DIR / "metering_standards" / "standards.json",
-        _BASE_DIR / "_internal" / "customization" / "metering_standards" / "standards.json",
-    ):
-        if candidate.exists():
-            return candidate
-    return _CUSTOMIZATION_DIR / "metering_standards" / "standards.json"
-
-_METERING_STANDARDS_FILE = _resolve_metering_standards_file()
+_METERING_STANDARDS_FILE = _bundled("customization", "metering_standards", "standards.json")
 
 def _load_metering_standards() -> Dict[str, MeteringStandard]:
     """Load metering standards from JSON file."""
@@ -686,7 +264,7 @@ def _load_metering_standards() -> Dict[str, MeteringStandard]:
                 description=values["description"]
             )
     except Exception as e:
-        print(f"Error loading metering standards: {e}")
+        log.error("Could not load metering standards: %s", e)
         # Minimal fallback if file doesn't exist
         standards["EBU R128"] = MeteringStandard(
             name="EBU R128", lufs_target=-23.0, lufs_tolerance=2.0,
@@ -697,23 +275,12 @@ def _load_metering_standards() -> Dict[str, MeteringStandard]:
 
 METERING_STANDARDS: Dict[str, MeteringStandard] = _load_metering_standards()
 
-# Active metering standard (default: EBU R128)
-CURRENT_METERING_STANDARD: str = "EBU R128"
-
 def get_current_metering_standard() -> MeteringStandard:
     """Return the currently active metering standard."""
-    return METERING_STANDARDS.get(CURRENT_METERING_STANDARD, next(iter(METERING_STANDARDS.values())))
-
-def set_metering_standard(name: str) -> bool:
-    """Set the active metering standard. Returns True if valid."""
-    global CURRENT_METERING_STANDARD
-    if name in METERING_STANDARDS:
-        CURRENT_METERING_STANDARD = name
-        return True
-    return False
+    return METERING_STANDARDS.get(CONFIG.metering_standard, next(iter(METERING_STANDARDS.values())))
 
 
-# ── Colori ───────────────────────────────────────────────────────────────────
+# ── Colours ─────────────────────────────────────────────────────────────────
 BG_DARK   = "#0d0f14"
 BG_CARD   = "#13161e"
 BG_CARD2  = "#1a1d26"
@@ -728,596 +295,7 @@ TEXT      = "#e0e4f0"
 TEXT_DIM  = "#7a80a0"
 CLOSE_BTN = "#ffffff"
 
-# ── Real-Time EBU R128 Audio Analyzer ───────────────────────────────────────
-class AudioAnalyzer:
-    """
-    Real-time DSP Audio Analyzer conforming to EBU R128 / ITU-R BS.1770-4.
-    Computes Short-term (3.0s) LUFS with true O(1) sliding window,
-    monitors continuous silence (< -40 dBFS) with configurable tolerance,
-    and detects dead stream conditions (0 bytes from FFmpeg for > dead_timeout).
-    """
-    _COEFFS = {
-        48000: {
-            "b_hs": np.array([1.53518289, -2.69180403, 1.19842626], dtype=np.float64),
-            "a_hs": np.array([1.0, -1.69069959, 0.73250471], dtype=np.float64),
-            "b_hp": np.array([0.99504430, -1.99008859, 0.99504430], dtype=np.float64),
-            "a_hp": np.array([1.0, -1.99007628, 0.99010090], dtype=np.float64),
-        },
-        44100: {
-            "b_hs": np.array([1.53090959, -2.65116903, 1.16916686], dtype=np.float64),
-            "a_hs": np.array([1.0, -1.66375011, 0.71265753], dtype=np.float64),
-            "b_hp": np.array([0.99460781, -1.98921562, 0.99460781], dtype=np.float64),
-            "a_hp": np.array([1.0, -1.98920104, 0.98923020], dtype=np.float64),
-        },
-    }
-
-    def __init__(
-        self,
-        sample_rate: int = 48000,
-        silence_threshold_lufs: float = -40.0,
-        silence_tolerance_sec: float = 5.0,
-        stream_dead_timeout_sec: float = 3.0,
-    ):
-        self.sample_rate = int(sample_rate)
-        self.silence_threshold_lufs = float(silence_threshold_lufs)
-        self.silence_tolerance_sec = float(silence_tolerance_sec)
-        self.stream_dead_timeout_sec = float(stream_dead_timeout_sec)
-
-        self._frames_shortterm = int(3.000 * self.sample_rate)  # 3.0s
-
-        self._init_filters()
-
-        self._history = deque()
-        self._acc_sum_sq_l = 0.0
-        self._acc_sum_sq_r = 0.0
-        self._acc_total_frames = 0
-        self._chunk_count = 0
-
-        self._last_data_time = time.monotonic()
-        self._silence_start_time = None
-        self._last_lufs = -70.0
-
-    def _init_filters(self):
-        if self.sample_rate in self._COEFFS:
-            coeffs = self._COEFFS[self.sample_rate]
-            self.b_hs = coeffs["b_hs"].copy()
-            self.a_hs = coeffs["a_hs"].copy()
-            self.b_hp = coeffs["b_hp"].copy()
-            self.a_hp = coeffs["a_hp"].copy()
-        else:
-            try:
-                import pyloudnorm as pyln
-                m = pyln.Meter(self.sample_rate)
-                self.b_hs = m._filters['high_shelf'].b.copy()
-                self.a_hs = m._filters['high_shelf'].a.copy()
-                self.b_hp = m._filters['high_pass'].b.copy()
-                self.a_hp = m._filters['high_pass'].a.copy()
-            except Exception:
-                coeffs = self._COEFFS[48000]
-                self.b_hs = coeffs["b_hs"].copy()
-                self.a_hs = coeffs["a_hs"].copy()
-                self.b_hp = coeffs["b_hp"].copy()
-                self.a_hp = coeffs["a_hp"].copy()
-
-        self.zi_hs_l = sig.lfilter_zi(self.b_hs, self.a_hs) * 0.0
-        self.zi_hs_r = sig.lfilter_zi(self.b_hs, self.a_hs) * 0.0
-        self.zi_hp_l = sig.lfilter_zi(self.b_hp, self.a_hp) * 0.0
-        self.zi_hp_r = sig.lfilter_zi(self.b_hp, self.a_hp) * 0.0
-
-    def reset(self):
-        """Reset internal accumulator state for clean reconnection."""
-        self._history.clear()
-        self._acc_sum_sq_l = 0.0
-        self._acc_sum_sq_r = 0.0
-        self._acc_total_frames = 0
-        self._chunk_count = 0
-        self._last_data_time = time.monotonic()
-        self._silence_start_time = None
-        self._last_lufs = -70.0
-        self.zi_hs_l = sig.lfilter_zi(self.b_hs, self.a_hs) * 0.0
-        self.zi_hs_r = sig.lfilter_zi(self.b_hs, self.a_hs) * 0.0
-        self.zi_hp_l = sig.lfilter_zi(self.b_hp, self.a_hp) * 0.0
-        self.zi_hp_r = sig.lfilter_zi(self.b_hp, self.a_hp) * 0.0
-
-    def process_chunk(self, chunk: np.ndarray | bytes, now: float | None = None) -> tuple[float, bool, bool]:
-        """
-        Processes stereo PCM chunk (int16 or float32).
-        Returns: (short_term_lufs, is_silence, is_stream_dead)
-        """
-        if now is None:
-            now = time.monotonic()
-        self._last_data_time = now
-
-        if isinstance(chunk, bytes):
-            audio = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) * (1.0 / 32768.0)
-            stereo = audio.reshape(-1, 2)
-        elif isinstance(chunk, np.ndarray):
-            if chunk.dtype == np.int16:
-                stereo = chunk.reshape(-1, 2).astype(np.float32) * (1.0 / 32768.0)
-            else:
-                stereo = chunk.reshape(-1, 2).astype(np.float32)
-        else:
-            raise TypeError("Chunk must be bytes or numpy.ndarray")
-
-        n_frames = stereo.shape[0]
-        if n_frames == 0:
-            st, is_sil, is_dead = self.get_status(now)
-            return st, is_sil, is_dead
-
-        # Two-stage stateful K-Weighting
-        fl, self.zi_hs_l = sig.lfilter(self.b_hs, self.a_hs, stereo[:, 0], zi=self.zi_hs_l)
-        fl, self.zi_hp_l = sig.lfilter(self.b_hp, self.a_hp, fl, zi=self.zi_hp_l)
-
-        fr, self.zi_hs_r = sig.lfilter(self.b_hs, self.a_hs, stereo[:, 1], zi=self.zi_hs_r)
-        fr, self.zi_hp_r = sig.lfilter(self.b_hp, self.a_hp, fr, zi=self.zi_hp_r)
-
-        sum_sq_l = float(np.dot(fl, fl))
-        sum_sq_r = float(np.dot(fr, fr))
-
-        self._chunk_count += 1
-        self._history.append((sum_sq_l, sum_sq_r, n_frames))
-        self._acc_sum_sq_l += sum_sq_l
-        self._acc_sum_sq_r += sum_sq_r
-        self._acc_total_frames += n_frames
-
-        while self._acc_total_frames - self._history[0][2] >= self._frames_shortterm:
-            old_l, old_r, old_f = self._history.popleft()
-            self._acc_sum_sq_l -= old_l
-            self._acc_sum_sq_r -= old_r
-            self._acc_total_frames -= old_f
-
-        # Guard against long-term floating-point accumulation drift
-        if self._acc_total_frames <= 0 or not self._history:
-            self._acc_sum_sq_l = 0.0
-            self._acc_sum_sq_r = 0.0
-            self._acc_total_frames = 0
-        else:
-            self._acc_sum_sq_l = max(0.0, self._acc_sum_sq_l)
-            self._acc_sum_sq_r = max(0.0, self._acc_sum_sq_r)
-            if self._chunk_count % 10000 == 0:
-                self._acc_sum_sq_l = max(0.0, sum(item[0] for item in self._history))
-                self._acc_sum_sq_r = max(0.0, sum(item[1] for item in self._history))
-                self._acc_total_frames = sum(item[2] for item in self._history)
-
-        if self._acc_total_frames > 0:
-            ms_l = self._acc_sum_sq_l / self._acc_total_frames
-            ms_r = self._acc_sum_sq_r / self._acc_total_frames
-            lufs = -0.691 + 10.0 * math.log10(ms_l + ms_r + 1e-10)
-            self._last_lufs = max(-70.0, lufs) if math.isfinite(lufs) else -70.0
-        else:
-            self._last_lufs = -70.0
-
-        st, is_sil, is_dead = self.get_status(now)
-        return st, is_sil, is_dead
-
-    def get_status(self, now: float | None = None) -> tuple[float, bool, bool]:
-        if now is None:
-            now = time.monotonic()
-
-        is_stream_dead = (now - self._last_data_time) > self.stream_dead_timeout_sec
-        current_lufs = -70.0 if is_stream_dead else self._last_lufs
-
-        is_below_threshold = (current_lufs <= self.silence_threshold_lufs) or is_stream_dead
-        if is_below_threshold:
-            if self._silence_start_time is None:
-                self._silence_start_time = now
-            silence_duration = now - self._silence_start_time
-            is_silence = silence_duration >= self.silence_tolerance_sec
-        else:
-            self._silence_start_time = None
-            is_silence = False
-
-        return current_lufs, is_silence, is_stream_dead
-
-
-# ── Cached FFT constants (computed once, shared by all instances) ──────────
-_FFT_CACHE_GLOBAL = {}
-def _get_fft_cache(sample_rate: int, fft_size: int = 2048, n_display: int = 256):
-    key = (sample_rate, fft_size, n_display)
-    if key not in _FFT_CACHE_GLOBAL:
-        # Pre-scale window to avoid float multiplication in realtime loop
-        window = (np.hanning(fft_size).astype(np.float32)) / 32768.0
-        log_freqs = np.logspace(np.log10(20), np.log10(20000), n_display)
-        freq_per_bin = sample_rate / fft_size
-        bin_indices = np.clip((log_freqs / freq_per_bin).astype(int), 0, fft_size // 2)
-        x_axis = np.log10(log_freqs).astype(np.float32)
-        _FFT_CACHE_GLOBAL[key] = (window, bin_indices, x_axis)
-    return _FFT_CACHE_GLOBAL[key]
-
-
-# ── Stream decode worker ────────────────────────────────────────────────────
-class StreamWorker(QObject):
-    error_signal = pyqtSignal(str)
-    status_signal = pyqtSignal(str)
-
-    def __init__(self, url: str):
-        super().__init__()
-        self.url = url
-        self._stop_event = threading.Event()
-        self._alive = True
-        self._thread = None
-        
-        self.sample_rate = 48000
-        self.analyzer = AudioAnalyzer(
-            sample_rate=self.sample_rate,
-            silence_threshold_lufs=CONFIG.silence_threshold_lufs,
-            silence_tolerance_sec=5.0,
-            stream_dead_timeout_sec=3.0,
-        )
-            
-        # Waveform ring buffers
-        self._waveform_arr_l = np.zeros(WAVEFORM_HISTORY, dtype=np.float32)
-        self._waveform_arr_r = np.zeros(WAVEFORM_HISTORY, dtype=np.float32)
-        self._waveform_write_idx = 0
-        
-        self._display_l = np.empty(WAVEFORM_HISTORY, dtype=np.float32)
-        self._display_r = np.empty(WAVEFORM_HISTORY, dtype=np.float32)
-        
-        # Stereo phase correlation (exponential moving average, ~1s time constant)
-        self._latest_corr = 0.0
-        
-        # Retry counter for transient error suppression
-        self._retry_count = 0
-        
-        # Small raw buffer (4096 frames) just for FFT calculations
-        self._raw_buf_size = 4096
-        self._raw_buf = np.zeros((self._raw_buf_size, 2), dtype=np.int16)
-        self._raw_write_idx = 0
-        self._raw_filled = 0
-        
-        # UI cached states
-        self._latest_lufs = -999.0
-        self._latest_is_silence = False
-        self._latest_is_stream_dead = False
-        self._latest_spec_l = np.zeros(256, dtype=np.float32) - 80.0
-        self._latest_spec_r = np.zeros(256, dtype=np.float32) - 80.0
-        
-        # Zero-allocation scratch envelope buffers for peak decimation
-        self._scratch_env_l = np.empty(2048, dtype=np.float32)
-        self._scratch_env_r = np.empty(2048, dtype=np.float32)
-        
-        self._last_ui_emit_time = 0.0
-        self._last_spectrum_update = 0.0
-        self._last_chunk_time = 0.0
-        self._fft_updated = False
-        
-        # ── Pre-allocated Thread-Safe UI Buffer ─────────────────────────────
-        self._state_lock = threading.Lock()
-        self._ui_waveform_l = np.zeros(WAVEFORM_HISTORY, dtype=np.float32)
-        self._ui_waveform_r = np.zeros(WAVEFORM_HISTORY, dtype=np.float32)
-        self._ui_spec_l = np.zeros(256, dtype=np.float32) - 80.0
-        self._ui_spec_r = np.zeros(256, dtype=np.float32) - 80.0
-        self._ui_lufs = -999.0
-        self._ui_is_silence = False
-        self._ui_is_stream_dead = False
-        self._ui_corr = 0.0
-        self._ui_fft_updated = False
-        self._ui_data_dirty = False
-        
-        # Pre-cache FFT constants to avoid lookups in process loop
-        self.fft_window, self.fft_bin_indices, _ = _get_fft_cache(self.sample_rate, 2048)
-
-    def start(self):
-        self._stop_event.clear()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    def stop(self):
-        self._alive = False
-        self._stop_event.set()
-
-    def _safe_emit(self, signal, *args):
-        if not self._alive: return
-        try: signal.emit(*args)
-        except (RuntimeError, AttributeError): pass
-
-    def _process_chunk(self, samples: np.ndarray):
-        if samples.size == 0:
-            return
-        
-        # 1. Reshape to stereo int16 for raw FFT circular buffer
-        stereo_int16 = samples.reshape(-1, 2)
-        n_frames = stereo_int16.shape[0]
-        # Normalization to float32 [-1.0, +1.0] once for both DSP and envelope
-        stereo_f32 = stereo_int16.astype(np.float32) * (1.0 / 32768.0)
-        
-        # 2. Update Small Raw Buffer for FFT
-        buf_size = self._raw_buf_size
-        if n_frames >= buf_size:
-            self._raw_buf[:] = stereo_int16[-buf_size:]
-            self._raw_write_idx = 0
-            self._raw_filled = buf_size
-        else:
-            end_idx = self._raw_write_idx + n_frames
-            if end_idx <= buf_size:
-                self._raw_buf[self._raw_write_idx:end_idx] = stereo_int16
-            else:
-                first_part = buf_size - self._raw_write_idx
-                self._raw_buf[self._raw_write_idx:] = stereo_int16[:first_part]
-                self._raw_buf[:n_frames - first_part] = stereo_int16[first_part:]
-            self._raw_write_idx = end_idx % buf_size
-            self._raw_filled = min(self._raw_filled + n_frames, buf_size)
-            
-        # 3. AudioAnalyzer EBU R128 Short-Term Loudness & Silence / Stream-Dead Detection
-        st_lufs, is_sil, is_dead = self.analyzer.process_chunk(stereo_f32)
-        self._latest_lufs = st_lufs
-        self._latest_is_silence = is_sil
-        self._latest_is_stream_dead = is_dead
-            
-        # 4. Stereo Phase Correlation (EMA, ~1s time constant) using stereo_f32
-        ch_l = stereo_f32[:, 0]
-        ch_r = stereo_f32[:, 1]
-        dot_lr = float(np.dot(ch_l, ch_r))
-        dot_ll = float(np.dot(ch_l, ch_l))
-        dot_rr = float(np.dot(ch_r, ch_r))
-        denom = math.sqrt(dot_ll * dot_rr)
-        inst_corr = dot_lr / denom if denom > 0 else 0.0
-        # Exponential moving average: alpha = chunk_duration / 1.0s
-        alpha = min(n_frames / self.sample_rate, 1.0)
-        self._latest_corr = (1.0 - alpha) * self._latest_corr + alpha * inst_corr
-            
-        # 5. Calculate symmetric min/max peak envelopes over small blocks
-        block_size = max(8, CONFIG.waveform_smooth * 16)
-        n_blocks = n_frames // block_size
-        
-        if n_blocks > 0:
-            abs_l = np.abs(ch_l[:n_blocks * block_size]).reshape(n_blocks, block_size)
-            abs_r = np.abs(ch_r[:n_blocks * block_size]).reshape(n_blocks, block_size)
-            
-            peaks_l = np.max(abs_l, axis=1)
-            peaks_r = np.max(abs_r, axis=1)
-            
-            req_size = 2 * n_blocks
-            if req_size > len(self._scratch_env_l):
-                self._scratch_env_l = np.empty(req_size + 512, dtype=np.float32)
-                self._scratch_env_r = np.empty(req_size + 512, dtype=np.float32)
-                
-            env_l = self._scratch_env_l[:req_size]
-            env_l[0::2] = peaks_l
-            env_l[1::2] = -peaks_l
-            
-            env_r = self._scratch_env_r[:req_size]
-            env_r[0::2] = peaks_r
-            env_r[1::2] = -peaks_r
-            
-            left_scaled = env_l
-            right_scaled = env_r
-        else:
-            left_scaled = np.zeros(2, dtype=np.float32)
-            right_scaled = np.zeros(2, dtype=np.float32)
-        n_new = len(left_scaled)
-        w_size = WAVEFORM_HISTORY
-        if n_new >= w_size:
-            self._waveform_arr_l[:] = left_scaled[-w_size:]
-            self._waveform_arr_r[:] = right_scaled[-w_size:]
-            self._waveform_write_idx = 0
-        else:
-            w_end = self._waveform_write_idx + n_new
-            if w_end <= w_size:
-                self._waveform_arr_l[self._waveform_write_idx:w_end] = left_scaled
-                self._waveform_arr_r[self._waveform_write_idx:w_end] = right_scaled
-            else:
-                first_part = w_size - self._waveform_write_idx
-                self._waveform_arr_l[self._waveform_write_idx:] = left_scaled[:first_part]
-                self._waveform_arr_r[self._waveform_write_idx:] = right_scaled[:first_part]
-                self._waveform_arr_l[:n_new - first_part] = left_scaled[first_part:]
-                self._waveform_arr_r[:n_new - first_part] = right_scaled[first_part:]
-            self._waveform_write_idx = w_end % w_size
-            
-        current_time = time.monotonic()
-        self._last_chunk_time = current_time
-        
-        # 5. FFT Update
-        if (current_time - self._last_spectrum_update >= SPECTRUM_UPDATE_INTERVAL
-                and self._raw_filled >= 2048):
-            self._last_spectrum_update = current_time
-            self._fft_updated = True
-            fft_size = 2048
-            start_idx = (self._raw_write_idx - fft_size) % buf_size
-            
-            if start_idx + fft_size <= buf_size:
-                fft_data = self._raw_buf[start_idx:start_idx + fft_size]
-            else:
-                n1 = buf_size - start_idx
-                fft_data = np.empty((fft_size, 2), dtype=np.int16)
-                fft_data[:n1] = self._raw_buf[start_idx:]
-                fft_data[n1:] = self._raw_buf[:fft_size - n1]
-                
-            left_ch = fft_data[:, 0].astype(np.float32)
-            right_ch = fft_data[:, 1].astype(np.float32)
-            
-            # Multiplied by pre-scaled windows to save 2 array multiplications per loop
-            fft_l = np.abs(np.fft.rfft(left_ch * self.fft_window))
-            fft_r = np.abs(np.fft.rfft(right_ch * self.fft_window))
-            
-            eps = np.float32(1e-10)
-            db_l = np.clip(20.0 * np.log10(fft_l / 2048 + eps), -80, 0)
-            db_r = np.clip(20.0 * np.log10(fft_r / 2048 + eps), -80, 0)
-            
-            self._latest_spec_l = db_l[self.fft_bin_indices]
-            self._latest_spec_r = db_r[self.fft_bin_indices]
-            
-        # 5. GUI Throttled state update
-        refresh_interval = CONFIG.refresh_ms * 0.001
-        if current_time - self._last_ui_emit_time >= refresh_interval:
-            self._last_ui_emit_time = current_time
-            
-            idx = self._waveform_write_idx
-            tail = w_size - idx
-            self._display_l[:tail] = self._waveform_arr_l[idx:]
-            self._display_l[tail:] = self._waveform_arr_l[:idx]
-            self._display_r[:tail] = self._waveform_arr_r[idx:]
-            self._display_r[tail:] = self._waveform_arr_r[:idx]
-            
-            with self._state_lock:
-                self._ui_waveform_l[:] = self._display_l
-                self._ui_waveform_r[:] = self._display_r
-                self._ui_spec_l[:] = self._latest_spec_l
-                self._ui_spec_r[:] = self._latest_spec_r
-                self._ui_lufs = self._latest_lufs
-                self._ui_is_silence = self._latest_is_silence
-                self._ui_is_stream_dead = self._latest_is_stream_dead
-                self._ui_corr = self._latest_corr
-                self._ui_fft_updated = self._fft_updated
-                self._ui_data_dirty = True
-                self._fft_updated = False
-
-    def _run(self):
-        while self._alive and not self._stop_event.is_set():
-            self._safe_emit(self.status_signal, "connecting")
-            container = None
-            
-            # Reset all DSP state for clean reconnection
-            self.analyzer.reset()
-            self._latest_corr = 0.0
-            self._waveform_arr_l[:] = 0
-            self._waveform_arr_r[:] = 0
-            self._waveform_write_idx = 0
-            self._raw_buf[:] = 0
-            self._raw_write_idx = 0
-            self._raw_filled = 0
-            self._latest_lufs = -999.0
-            self._latest_is_silence = False
-            self._latest_is_stream_dead = False
-            self._last_chunk_time = 0.0
-            self._latest_spec_l[:] = -80.0
-            self._latest_spec_r[:] = -80.0
-            with self._state_lock:
-                self._ui_lufs = -999.0
-                self._ui_is_silence = False
-                self._ui_is_stream_dead = False
-                self._ui_corr = 0.0
-                self._ui_fft_updated = False
-                self._ui_data_dirty = False
-            try:
-                # Open the audio stream in-process with timeout, auto-reconnect, and strict protocol whitelist
-                container = av.open(self.url, options={
-                    'probesize': str(CONFIG.probesize),
-                    'analyzeduration': str(CONFIG.analyzeduration),
-                    'timeout': '15000000',      # 15 seconds connection timeout (in microseconds)
-                    'rw_timeout': '15000000',   # 15 seconds read/write stall timeout (in microseconds)
-                    'reconnect': '1',           # Enable auto-reconnect
-                    'reconnect_at_eof': '1',    # Auto-reconnect at EOF
-                    'reconnect_streamed': '1',  # Auto-reconnect streamed
-                    'reconnect_delay_max': '5', # Max reconnect retry delay in seconds
-                    'protocol_whitelist': 'http,https,tcp,tls,crypto,data'
-                })
-                
-                if not container.streams.audio:
-                    raise ValueError("No audio stream found")
-                    
-                audio_stream = container.streams.audio[0]
-                native_rate = audio_stream.codec_context.sample_rate or 48000
-                
-                # Dynamically match native sample rate to avoid fractional resampling computations
-                self.sample_rate = native_rate
-                if self.analyzer.sample_rate != native_rate:
-                    self.analyzer = AudioAnalyzer(
-                        sample_rate=native_rate,
-                        silence_threshold_lufs=CONFIG.silence_threshold_lufs,
-                        silence_tolerance_sec=5.0,
-                        stream_dead_timeout_sec=3.0,
-                    )
-                    
-                # Cache FFT constants for the native rate
-                self.fft_window, self.fft_bin_indices, _ = _get_fft_cache(native_rate, 2048)
-                
-                # Setup resampler to output standard stereo s16 at native sample rate (no rate change)
-                resampler = AudioResampler(
-                    format='s16',
-                    layout='stereo',
-                    rate=native_rate
-                )
-                
-                self._retry_count = 0  # Reset retry counter on successful connection
-                
-                target_size = int(2 * native_rate * 0.1)  # 100ms of stereo samples
-                target_size += target_size % 2
-                acc_buf = np.empty(target_size + 96000, dtype=np.int16)
-                acc_idx = 0
-                first_chunk_received = False
-                
-                # Decode packets and feed samples chunk-by-chunk to the DSP pipeline
-                for packet in container.demux(audio_stream):
-                    if self._stop_event.is_set() or not self._alive:
-                        break
-                    try:
-                        for frame in packet.decode():
-                            if self._stop_event.is_set() or not self._alive:
-                                break
-                            
-                            is_native = (
-                                frame.format.name == 's16' and 
-                                frame.sample_rate == native_rate and 
-                                frame.layout.name == 'stereo'
-                            )
-                            
-                            resampled_frames = [frame] if is_native else resampler.resample(frame)
-                            for resampled in resampled_frames:
-                                samples = resampled.to_ndarray()[0]
-                                n_s = len(samples)
-                                
-                                if acc_idx + n_s > len(acc_buf):
-                                    acc_buf = np.resize(acc_buf, acc_idx + n_s + target_size)
-                                    
-                                acc_buf[acc_idx:acc_idx + n_s] = samples
-                                acc_idx += n_s
-                                
-                                if acc_idx >= target_size:
-                                    if not first_chunk_received:
-                                        first_chunk_received = True
-                                        self._retry_count = 0
-                                        self._safe_emit(self.status_signal, "live")
-                                    self._process_chunk(acc_buf[:acc_idx])
-                                    acc_idx = 0
-                    except av.FFmpegError:
-                        # Skip corrupted/missing frames silently
-                        pass
-                            
-                # Flush the resampler at EOF
-                if self._alive and not self._stop_event.is_set():
-                    for resampled in resampler.resample(None):
-                        samples = resampled.to_ndarray()[0]
-                        n_s = len(samples)
-                        if acc_idx + n_s > len(acc_buf):
-                            acc_buf = np.resize(acc_buf, acc_idx + n_s + target_size)
-                        acc_buf[acc_idx:acc_idx + n_s] = samples
-                        acc_idx += n_s
-                    
-                    if acc_idx > 0:
-                        self._process_chunk(acc_buf[:acc_idx])
-                        acc_idx = 0
-                        
-            except Exception as e:
-                self._retry_count += 1
-                if self._alive and self._retry_count > 2:
-                    # Only show error in UI after 2+ consecutive failures
-                    self._safe_emit(self.error_signal, str(e))
-            finally:
-                resampler = None
-                if container:
-                    try:
-                        container.close()
-                    except Exception:
-                        pass
-                    container = None
-                        
-            # If the connection drops, wait before attempting reconnect with progressive backoff:
-            # 1st retry: 3s (recovers rapidly from momentary network jitter)
-            # 2nd retry: 10s
-            # 3rd retry and onwards: 30s
-            if self._alive and not self._stop_event.is_set():
-                self._safe_emit(self.status_signal, "stopped")
-                delays = [3.0, 10.0, 30.0]
-                backoff_delay = delays[min(self._retry_count, len(delays) - 1)]
-                self._stop_event.wait(backoff_delay)
-                self._retry_count += 1
-                
-        if self._alive:
-            self._safe_emit(self.status_signal, "stopped")
-
-
-# ── Registro globale processi ffplay ─────────────────────────────────────────
+# ── Registry of running ffplay processes ─────────────────────────────────────────
 _ffplay_procs: list[subprocess.Popen] = []
 _ffplay_lock = threading.Lock()
 
@@ -1341,7 +319,7 @@ def kill_all_ffplay():
 atexit.register(kill_all_ffplay)
 
 
-# ── Worker thread per riproduzione audio ─────────────────────────────────────
+# ── Audio preview thread ─────────────────────────────────────
 class AudioPlayer(QObject):
     stopped = pyqtSignal()
 
@@ -1357,7 +335,7 @@ class AudioPlayer(QObject):
 
     def stop(self):
         self._stop_event.set()
-        # Killa subito il processo per sbloccare il thread in attesa
+        # Kill the process at once to release the waiting thread
         with self._lock: proc = self._proc
         if proc:
             try:
@@ -1402,7 +380,8 @@ class AudioPlayer(QObject):
                     if proc.poll() is not None: break
                     time.sleep(0.1)
                 if proc.poll() is None: proc.kill()
-        except Exception: pass
+        except Exception as exc:
+            log.error("Audio preview failed (is ffplay installed?): %s", exc)
         finally:
             if proc:
                 try: proc.wait(timeout=3)
@@ -1417,12 +396,12 @@ class AudioPlayer(QObject):
 
 # ── Dialog Options ──────────────────────────────────────────────────────
 class OptionsDialog(QDialog):
-    """Dialog per configurare liberamente tutti i parametri di streaming e display."""
+    """Edits a copy of the settings; nothing changes until Apply."""
 
     config_changed = pyqtSignal()
     _smtp_test_done_sig = pyqtSignal(bool, str, str)
 
-    # ── stile slider condiviso ───────────────────────────────────────────
+    # ── shared slider style ───────────────────────────────────────────
     _SLIDER_STYLE = f"""
         QSlider {{
             min-height: 24px;
@@ -1448,9 +427,10 @@ class OptionsDialog(QDialog):
         }}
     """
 
-    def __init__(self, parent=None):
+    def __init__(self, store: SettingsStore, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("⚙ Streams Configurations")
+        self._store = store
+        self.setWindowTitle("⚙ Options")
         self.setMinimumSize(820, 600)
         self.resize(820, 800)
         self.setStyleSheet(f"""
@@ -1521,13 +501,13 @@ class OptionsDialog(QDialog):
         self._build_ui()
         self._smtp_test_done_sig.connect(self._on_smtp_test_result)
 
-    # ── helper: crea una riga label + slider + spinbox + info ─────────────
+    # ── helper: one row of label + slider + spinbox + info ─────────────
     def _make_slider_row(self, parent_layout, label: str, min_v: int, max_v: int,
                          value: int, fmt: str, tip: str = "") -> tuple:
         """
-        Crea label + slider + spinbox editabile + info_label in una riga.
-        Lo slider e lo spinbox sono sincronizzati bidirezionalmente.
-        Ritorna (slider, spinbox, info_label).
+        Create label + slider + editable spinbox + info label in one row.
+        Slider and spinbox follow each other.
+        Returns (slider, spinbox, info_label).
         """
         row = QHBoxLayout()
         row.setSpacing(10)
@@ -1545,7 +525,7 @@ class OptionsDialog(QDialog):
         slider.setFixedWidth(220)
         slider.setStyleSheet(self._SLIDER_STYLE)
 
-        # SpinBox editabile sincronizzato con lo slider
+        # Editable spinbox synchronised with the slider
         spinbox = QSpinBox()
         spinbox.setRange(min_v, max_v)
         spinbox.setValue(value)
@@ -1566,13 +546,13 @@ class OptionsDialog(QDialog):
         if tip:
             spinbox.setToolTip(tip)
 
-        # Label per info aggiuntive (unità, ms, FPS, etc.)
+        # Extra information (unit, ms, FPS, ...)
         info_lbl = QLabel(fmt.format(value))
         info_lbl.setFixedWidth(100)
         info_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
         info_lbl.setStyleSheet(f"color: {TEXT_DIM}; font-family: 'Courier New'; font-size: 13px;")
 
-        # Sincronizzazione bidirezionale slider ↔ spinbox
+        # Two-way synchronisation slider ↔ spinbox
         slider.valueChanged.connect(spinbox.setValue)
         spinbox.valueChanged.connect(slider.setValue)
 
@@ -1599,7 +579,7 @@ class OptionsDialog(QDialog):
         
         header_row.addStretch()
         
-        title = QLabel("⚙ STREAMs CONFIGURATION")
+        title = QLabel("⚙ OPTIONS")
         title.setStyleSheet(
             f"color: {ACCENT}; font-size: 20px; font-weight: bold; font-family: 'Courier New';")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1614,12 +594,12 @@ class OptionsDialog(QDialog):
         
         layout.addLayout(header_row)
 
-        note = QLabel("Le modifiche si applicano ai prossimi stream aggiunti.")
+        note = QLabel("Probing changes apply at the next connection, everything else immediately.")
         note.setStyleSheet(f"color: {TEXT_DIM}; font-size: 14px; font-family: 'Courier New';")
         note.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(note)
 
-        # ── Scroll Area per contenuto ────────────────────────────────────
+        # ── Scroll area ────────────────────────────────────
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -1645,7 +625,7 @@ class OptionsDialog(QDialog):
         scroll_layout.setContentsMargins(0, 0, 10, 0)
 
         # ════════════════════════════════════════════════════════════════
-        # Gruppo: Decodifica stream
+        # Group: stream probing
         # ════════════════════════════════════════════════════════════════
         grp_ff = QGroupBox("Stream Probing Parameters")
         ff_layout = QVBoxLayout(grp_ff)
@@ -1676,7 +656,7 @@ class OptionsDialog(QDialog):
         scroll_layout.addWidget(grp_ff)
 
         # ════════════════════════════════════════════════════════════════
-        # Gruppo: Display
+        # Group: display
         # ════════════════════════════════════════════════════════════════
         grp_disp = QGroupBox("Display")
         disp_layout = QVBoxLayout(grp_disp)
@@ -1708,7 +688,7 @@ class OptionsDialog(QDialog):
         scroll_layout.addWidget(grp_disp)
 
         # ════════════════════════════════════════════════════════════════
-        # Gruppo: Metering Standard (colorazione LUFS / correlazione)
+        # Group: metering standard (LUFS / correlation colours)
         # ════════════════════════════════════════════════════════════════
         grp_meter = QGroupBox("Standard Metering (LUFS / Phase Coloring)")
         meter_layout = QVBoxLayout(grp_meter)
@@ -1725,20 +705,18 @@ class OptionsDialog(QDialog):
         self._metering_combo = QComboBox()
         self._metering_combo.setMinimumHeight(28)
         
-        # Popola con tutti gli standard disponibili
+        # All available standards
         for std_name in METERING_STANDARDS.keys():
             self._metering_combo.addItem(std_name, std_name)
         
-        # Seleziona lo standard corrente
-        current_idx = list(METERING_STANDARDS.keys()).index(CURRENT_METERING_STANDARD) \
-            if CURRENT_METERING_STANDARD in METERING_STANDARDS else 0
+        current_idx = max(0, self._metering_combo.findData(CONFIG.metering_standard))
         self._metering_combo.setCurrentIndex(current_idx)
         
         std_row.addWidget(std_lbl)
         std_row.addWidget(self._metering_combo, 1)
         meter_layout.addLayout(std_row)
 
-        # Label descrizione standard
+        # Description of the standard
         self._std_desc = QLabel()
         self._std_desc.setWordWrap(True)
         self._std_desc.setStyleSheet(f"color: {TEXT_DIM}; font-size: 13px; font-family: 'Courier New'; padding: 6px;")
@@ -1751,14 +729,14 @@ class OptionsDialog(QDialog):
         self._std_values.setAlignment(Qt.AlignmentFlag.AlignCenter)
         meter_layout.addWidget(self._std_values)
 
-        # Collega cambio selezione → aggiornamento descrizione
+        # Update the description when the selection changes
         self._metering_combo.currentTextChanged.connect(self._update_metering_desc)
         self._update_metering_desc(self._metering_combo.currentText())
 
         scroll_layout.addWidget(grp_meter)
 
         # ════════════════════════════════════════════════════════════════
-        # Gruppo: Email Template
+        # Group: email template
         # ════════════════════════════════════════════════════════════════
         grp_email = QGroupBox("Email Template")
         email_layout = QVBoxLayout(grp_email)
@@ -1814,22 +792,22 @@ class OptionsDialog(QDialog):
         scroll_layout.addWidget(grp_email)
 
         # ════════════════════════════════════════════════════════════════
-        # Gruppo: Automated Background Email Alerts (SMTP 24/7)
+        # Group: alert emails (SMTP)
         # ════════════════════════════════════════════════════════════════
-        grp_alert = QGroupBox("Automated Silence & Stream-Down Alerts (SMTP)")
+        grp_alert = QGroupBox("Silence & Stream-Down Alerts (SMTP)")
         alert_layout = QVBoxLayout(grp_alert)
         alert_layout.setSpacing(8)
 
-        self._alerts_enabled_chk = QCheckBox("Enable Silence & Connection Drop Detection (24/7 Monitoring)")
+        self._alerts_enabled_chk = QCheckBox("Enable alerts (LoudStream must stay open)")
         self._alerts_enabled_chk.setChecked(CONFIG.silence_alerts_enabled)
         self._alerts_enabled_chk.setStyleSheet(f"color: {TEXT}; font-size: 14px; font-family: 'Courier New'; font-weight: bold;")
         alert_layout.addWidget(self._alerts_enabled_chk)
 
-        # Silence Volume Threshold (dBFS)
+        # Silence threshold
         vol_row = QHBoxLayout()
-        vol_lbl = QLabel("Silence Volume Threshold (dBFS):")
+        vol_lbl = QLabel("Silence threshold (LUFS):")
         self._silence_thresh_spin = QSpinBox()
-        self._silence_thresh_spin.setRange(-80, -20)
+        self._silence_thresh_spin.setRange(-69, -20)
         self._silence_thresh_spin.setValue(int(CONFIG.silence_threshold_lufs))
         self._silence_thresh_spin.setFixedWidth(90)
         vol_row.addWidget(vol_lbl)
@@ -1837,21 +815,21 @@ class OptionsDialog(QDialog):
         vol_row.addWidget(self._silence_thresh_spin)
         alert_layout.addLayout(vol_row)
 
-        # Silence / Down threshold (mins)
+        # Confirmation time
         thresh_row = QHBoxLayout()
-        thresh_lbl = QLabel("Silence/Down Threshold (mins):")
-        self._alert_mins_spin = QSpinBox()
-        self._alert_mins_spin.setRange(1, 120)
-        self._alert_mins_spin.setValue(int(CONFIG.silence_alert_mins))
-        self._alert_mins_spin.setFixedWidth(90)
+        thresh_lbl = QLabel("Report after a continuous problem of (seconds):")
+        self._confirm_spin = QSpinBox()
+        self._confirm_spin.setRange(10, 3600)
+        self._confirm_spin.setValue(CONFIG.alert_confirm_seconds)
+        self._confirm_spin.setFixedWidth(90)
         thresh_row.addWidget(thresh_lbl)
         thresh_row.addStretch()
-        thresh_row.addWidget(self._alert_mins_spin)
+        thresh_row.addWidget(self._confirm_spin)
         alert_layout.addLayout(thresh_row)
 
         # Cooldown (mins)
         cool_row = QHBoxLayout()
-        cool_lbl = QLabel("Alert Repeat Cooldown (mins):")
+        cool_lbl = QLabel("Repeat while still down every (mins):")
         self._cooldown_mins_spin = QSpinBox()
         self._cooldown_mins_spin.setRange(5, 1440)
         self._cooldown_mins_spin.setValue(int(CONFIG.alert_cooldown_mins))
@@ -1862,7 +840,7 @@ class OptionsDialog(QDialog):
         alert_layout.addLayout(cool_row)
 
         # Global alert recipient email
-        dest_lbl = QLabel("Global Recipient Email:")
+        dest_lbl = QLabel("Global recipients (separate several with a comma):")
         alert_layout.addWidget(dest_lbl)
         self._global_email_edit = QLineEdit(CONFIG.global_alert_email)
         self._global_email_edit.setPlaceholderText("e.g. alerts@myradio.com")
@@ -1876,7 +854,7 @@ class OptionsDialog(QDialog):
         alert_layout.addWidget(self._global_email_edit)
 
         # SMTP settings
-        self._smtp_enabled_chk = QCheckBox("Enable Automated Background SMTP Emailing")
+        self._smtp_enabled_chk = QCheckBox("Send alerts by email")
         self._smtp_enabled_chk.setChecked(CONFIG.smtp_enabled)
         self._smtp_enabled_chk.setStyleSheet(f"color: {ACCENT}; font-size: 14px; font-family: 'Courier New'; font-weight: bold;")
         alert_layout.addWidget(self._smtp_enabled_chk)
@@ -1905,16 +883,25 @@ class OptionsDialog(QDialog):
         self._smtp_pass_edit.setEchoMode(QLineEdit.EchoMode.Password)
         smtp_grid.addWidget(self._smtp_pass_edit, 1, 3)
 
+        smtp_grid.addWidget(QLabel("From address:"), 2, 0)
+        self._smtp_from_edit = QLineEdit(CONFIG.smtp_from)
+        self._smtp_from_edit.setPlaceholderText("only if different from the username")
+        smtp_grid.addWidget(self._smtp_from_edit, 2, 1)
+
+        smtp_grid.addWidget(QLabel("Security:"), 2, 2)
+        self._smtp_security_combo = QComboBox()
+        for mode, text in zip(SECURITY_MODES, ("SSL/TLS (465)", "STARTTLS (587)", "None - not encrypted")):
+            self._smtp_security_combo.addItem(text, mode)
+        self._smtp_security_combo.setCurrentIndex(SECURITY_MODES.index(CONFIG.smtp_security))
+        self._smtp_security_combo.currentIndexChanged.connect(self._suggest_port)
+        smtp_grid.addWidget(self._smtp_security_combo, 2, 3)
+
         alert_layout.addLayout(smtp_grid)
 
         smtp_btn_row = QHBoxLayout()
-        self._smtp_tls_chk = QCheckBox("Use TLS/STARTTLS")
-        self._smtp_tls_chk.setChecked(CONFIG.smtp_tls)
-        smtp_btn_row.addWidget(self._smtp_tls_chk)
-
-        test_smtp_btn = QPushButton("✉ Test SMTP Connection")
-        test_smtp_btn.setFixedHeight(34)
-        test_smtp_btn.setStyleSheet(f"""
+        self._test_smtp_btn = QPushButton("✉ Send test email")
+        self._test_smtp_btn.setFixedHeight(34)
+        self._test_smtp_btn.setStyleSheet(f"""
             QPushButton {{
                 background: {BG_CARD2}; color: {GREEN};
                 border: 1px solid {GRAY}; border-radius: 4px;
@@ -1922,8 +909,8 @@ class OptionsDialog(QDialog):
             }}
             QPushButton:hover {{ background: {GREEN}; color: #000; }}
         """)
-        test_smtp_btn.clicked.connect(self._test_smtp_connection)
-        smtp_btn_row.addWidget(test_smtp_btn)
+        self._test_smtp_btn.clicked.connect(self._test_smtp_connection)
+        smtp_btn_row.addWidget(self._test_smtp_btn)
         alert_layout.addLayout(smtp_btn_row)
 
         scroll_layout.addWidget(grp_alert)
@@ -1934,7 +921,7 @@ class OptionsDialog(QDialog):
         scroll.setWidget(scroll_content)
         layout.addWidget(scroll, 1)
 
-        # ── Pulsanti ─────────────────────────────────────────────────────
+        # ── Buttons ─────────────────────────────────────────────────────
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
 
@@ -1972,6 +959,12 @@ class OptionsDialog(QDialog):
         btn_row.addWidget(apply_btn)
         layout.addLayout(btn_row)
 
+    def _suggest_port(self):
+        """Follow the security mode, but keep a port the user chose deliberately."""
+        if self._smtp_port_spin.value() in (25, 465, 587):
+            self._smtp_port_spin.setValue({"ssl": 465, "starttls": 587, "none": 25}[
+                self._smtp_security_combo.currentData()])
+
     def _update_metering_desc(self, std_name: str):
         """Updates the description and target values for the selected standard."""
         if std_name in METERING_STANDARDS:
@@ -1986,141 +979,133 @@ class OptionsDialog(QDialog):
             self._std_values.setText("")
 
     def _reset_defaults(self):
-        self._probe_slider.setValue(150)
-        self._analyze_slider.setValue(1000)
-        self._refresh_slider.setValue(100)
-        self._smooth_slider.setValue(4)
-        # Reset metering standard to EBU R128
-        idx = list(METERING_STANDARDS.keys()).index("EBU R128")
-        self._metering_combo.setCurrentIndex(idx)
-
-        # Load factory defaults from the default file (if available)
-        defaults = {}
-        if _EMAIL_TEMPLATE_DEFAULT.exists():
-            try:
-                with open(_EMAIL_TEMPLATE_DEFAULT, "r", encoding="utf-8") as f:
-                    defaults = json.load(f)
-            except Exception:
-                pass
-
-        # Reset email template
-        self._email_subject.setText(defaults.get("subject", "[LoudStream] Issue with stream: {stream_name}"))
-        self._email_body.setPlainText(defaults.get("body", "Stream URL: {stream_url}\nStream Name: {stream_name}\n\nIssue description:\n"))
-        # Reset alert settings from default file
-        self._alerts_enabled_chk.setChecked(bool(defaults.get("silence_alerts_enabled", True)))
-        self._silence_thresh_spin.setValue(int(defaults.get("silence_threshold_lufs", -40)))
-        self._alert_mins_spin.setValue(int(defaults.get("silence_alert_mins", 10)))
-        self._cooldown_mins_spin.setValue(int(defaults.get("alert_cooldown_mins", 60)))
-        self._smtp_enabled_chk.setChecked(bool(defaults.get("smtp_enabled", False)))
+        """Restore factory values, except for the mail server and the recipients."""
+        d = Settings()
+        self._probe_slider.setValue(d.probesize // 1000)
+        self._analyze_slider.setValue(d.analyzeduration // 1000)
+        self._refresh_slider.setValue(d.refresh_ms)
+        self._smooth_slider.setValue(d.waveform_smooth)
+        self._metering_combo.setCurrentIndex(max(0, self._metering_combo.findData(d.metering_standard)))
+        self._email_subject.setText(d.email_subject)
+        self._email_body.setPlainText(d.email_body)
+        self._alerts_enabled_chk.setChecked(d.silence_alerts_enabled)
+        self._silence_thresh_spin.setValue(int(d.silence_threshold_lufs))
+        self._confirm_spin.setValue(d.alert_confirm_seconds)
+        self._cooldown_mins_spin.setValue(d.alert_cooldown_mins)
 
     def _on_smtp_test_result(self, success: bool, msg: str, to_email: str):
+        self._test_smtp_btn.setEnabled(True)
         if success:
             QMessageBox.information(self, "SMTP Test Success", f"✓ Test email sent successfully to:\n{to_email}")
         else:
             QMessageBox.critical(self, "SMTP Test Failure", f"✗ Could not send test email:\n{msg}")
 
-    def _test_smtp_connection(self):
-        to_email = self._global_email_edit.text().strip()
-        if not to_email:
-            QMessageBox.warning(self, "SMTP Test Error", "Please enter a Global Recipient Email first.")
-            return
-
-        test_cfg = {
-            "enabled": True,
-            "host": self._smtp_host_edit.text().strip(),
-            "port": self._smtp_port_spin.value(),
-            "user": self._smtp_user_edit.text().strip(),
-            "pass": self._smtp_pass_edit.text(),
-            "tls": self._smtp_tls_chk.isChecked(),
-        }
-
-        def _on_smtp_test_done(success: bool, msg: str):
-            try:
-                self._smtp_test_done_sig.emit(success, msg, to_email)
-            except RuntimeError:
-                pass
-
-        send_smtp_email_async(
-            to_email,
-            "[LoudStream Test] SMTP Connection Test",
-            "This is a test notification from LoudStream automated monitor.\nYour SMTP settings are working properly!",
-            on_complete=_on_smtp_test_done,
-            smtp_config=test_cfg,
+    def _edited_settings(self) -> Settings:
+        return replace(
+            CONFIG,
+            probesize=self._probe_slider.value() * 1000,
+            analyzeduration=self._analyze_slider.value() * 1000,
+            refresh_ms=self._refresh_slider.value(),
+            waveform_smooth=self._smooth_slider.value(),
+            metering_standard=self._metering_combo.currentData(),
+            email_subject=self._email_subject.text(),
+            email_body=self._email_body.toPlainText(),
+            silence_alerts_enabled=self._alerts_enabled_chk.isChecked(),
+            silence_threshold_lufs=float(self._silence_thresh_spin.value()),
+            alert_confirm_seconds=self._confirm_spin.value(),
+            alert_cooldown_mins=self._cooldown_mins_spin.value(),
+            global_alert_email=self._global_email_edit.text().strip(),
+            smtp_enabled=self._smtp_enabled_chk.isChecked(),
+            smtp_host=self._smtp_host_edit.text().strip(),
+            smtp_port=self._smtp_port_spin.value(),
+            smtp_security=self._smtp_security_combo.currentData(),
+            smtp_user=self._smtp_user_edit.text().strip(),
+            smtp_from=self._smtp_from_edit.text().strip(),
+            smtp_pass=self._smtp_pass_edit.text(),
         )
 
+    def _test_smtp_connection(self):
+        valid, invalid = split_recipients(self._global_email_edit.text())
+        if invalid or not valid:
+            QMessageBox.warning(self, "SMTP Test", "Not a valid address: " + ", ".join(invalid)
+                                if invalid else "Please enter a global recipient first.")
+            return
+        cfg = smtp_config(self._edited_settings())
+        self._test_smtp_btn.setEnabled(False)
+        _BG_EXECUTOR.submit(self._run_smtp_test, cfg, valid)
+
+    def _run_smtp_test(self, cfg: SmtpConfig, recipients: list[str]):
+        """Runs in the background, through exactly the same code as real alerts."""
+        try:
+            result = deliver(cfg, recipients, "[LoudStream Test] Email alerts are working",
+                             "This is a test from LoudStream.\nAlert emails will arrive like this one.\n")
+            ok, msg = not result.refused, result.describe()
+        except Exception as exc:
+            ok, msg = False, describe_error(exc)
+        try:
+            self._smtp_test_done_sig.emit(ok, msg, ", ".join(recipients))
+        except RuntimeError:
+            pass  # dialog closed meanwhile
+
     def _apply(self):
-        CONFIG.probesize         = self._probe_slider.value() * 1000
-        CONFIG.analyzeduration   = self._analyze_slider.value() * 1000
-        CONFIG.refresh_ms        = self._refresh_slider.value()
-        CONFIG.waveform_smooth   = self._smooth_slider.value()
-        # Applica metering standard
-        selected_std = self._metering_combo.currentData()
-        set_metering_standard(selected_std)
-        # Applica email template & alert config
-        CONFIG.email_subject     = self._email_subject.text()
-        CONFIG.email_body        = self._email_body.toPlainText()
-        CONFIG.silence_alerts_enabled = self._alerts_enabled_chk.isChecked()
-        CONFIG.silence_threshold_lufs = float(self._silence_thresh_spin.value())
-        CONFIG.silence_alert_mins     = float(self._alert_mins_spin.value())
-        CONFIG.alert_cooldown_mins    = float(self._cooldown_mins_spin.value())
-        CONFIG.global_alert_email     = self._global_email_edit.text().strip()
-        CONFIG.smtp_enabled           = self._smtp_enabled_chk.isChecked()
-        CONFIG.smtp_host              = self._smtp_host_edit.text().strip()
-        CONFIG.smtp_port              = self._smtp_port_spin.value()
-        CONFIG.smtp_user              = self._smtp_user_edit.text().strip()
-        CONFIG.smtp_pass              = self._smtp_pass_edit.text()
-        CONFIG.smtp_tls               = self._smtp_tls_chk.isChecked()
-        _save_email_template()
+        global CONFIG
+        new = self._edited_settings()
+        _, invalid = split_recipients(new.global_alert_email)
+        problems = [f"Invalid recipient: {a}" for a in invalid]
+        if new.smtp_enabled:
+            try:
+                smtp_config(new).check()
+            except Exception as exc:
+                problems.append(str(exc))
+        if problems:
+            QMessageBox.warning(self, "Email settings", "\n".join(problems))
+            return
+        try:
+            if self._store.needs_plaintext(new):
+                answer = QMessageBox.question(
+                    self, "Password storage",
+                    "No secure password storage is available on this computer.\n\n"
+                    "Save the SMTP password unencrypted, readable only by your user account?\n"
+                    "Choose No to go back; you can use the LOUDSTREAM_SMTP_PASS environment variable instead.")
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+            self._store.save(new)
+        except OSError as exc:
+            QMessageBox.critical(self, "Settings not saved",
+                                 f"{exc}\n\nThe changes apply until LoudStream is closed.")
+        CONFIG = new
         self.config_changed.emit()
         self.accept()
 
 
-# ── Widget singolo stream ─────────────────────────────────────────────────────
+# ── One stream ─────────────────────────────────────────────────────
 class StreamCard(QFrame):
     remove_requested = pyqtSignal(object)
-    listen_requested = pyqtSignal(object)   # emesso quando si vuole ascoltare
+    listen_requested = pyqtSignal(object)   # emitted to start or stop listening
 
-    def __init__(self, url: str, index: int, parent=None, email: str = "", stagger_delay_ms: int = 0, name: str = ""):
+    def __init__(self, monitor: Monitor, stream: PresetStream, index: int, parent=None, delay_ms: int = 0):
         super().__init__(parent)
-        self.url = url
+        self._monitor = monitor
+        self.url = stream.url
         self.index = index
-        self._custom_name = name.strip()  # nome impostato dall'utente o dal CSV
-        self._email = email             # email di contatto per supporto
-        
-        self._status = "connecting"
+        self._custom_name = stream.name.strip()  # from the user or the CSV
+        self._email = stream.email
+
+        self._state = State.CHECKING
+        self._problem: Problem | None = None
         self._in_error = False
-        self._worker = None
         self._listening = False
-        
-        # ── Zero-allocation pre-allocated display buffers ──
-        self._display_waveform_l = np.zeros(WAVEFORM_HISTORY, dtype=np.float32)
-        self._display_waveform_r = np.zeros(WAVEFORM_HISTORY, dtype=np.float32)
-        self._display_spec_l = np.zeros(256, dtype=np.float32) - 80.0
-        self._display_spec_r = np.zeros(256, dtype=np.float32) - 80.0
-        
-        # ── Silence & Stream-Down Automated Alert tracking ──
-        self._down_start_time = None
-        self._down_reason = ""
-        self._alert_sent = False
-        self._alert_in_flight = False
-        self._last_alert_attempt_time = None
-        self._last_alert_key = ""
-        self._current_lufs = -999.0        # unthrottled LUFS reading for accurate alert detection
-        self._healthy_since = None         # debounced recovery tracking
-        self._is_visual_alert = False      # tracks if border is highlighted in red alert state
-        
-        # ── Performance: color cache & display values (throttled updates) ──
-        self._last_lufs_color  = None      # cached LUFS color (avoid setStyleSheet)
-        self._last_corr_color  = None      # cached Correlation color
-        self._last_lufs_display = -999.0   # last displayed LUFS value (for text throttle)
-        self._last_corr_display = -999.0   # last displayed correlation value
+        self._last_border = None
+        self._curves_shown = False
+        self._display = DisplayData.empty()
 
         self._build_ui()
-        # Stagger stream startup to reduce network contention when loading many streams
-        if stagger_delay_ms > 0:
-            QTimer.singleShot(stagger_delay_ms, self._start_stream)
-        else:
-            self._start_stream()
+        # Staggered start reduces network contention when loading many streams
+        self.stream_id = monitor.add(self.url, self._custom_name, self._email, delay_ms / 1000)
+
+    @property
+    def stream(self) -> PresetStream:
+        return PresetStream(self._custom_name, self.url, self._email)
 
     # ── UI ────────────────────────────────────────────────────────────────────
     def _build_ui(self):
@@ -2146,13 +1131,13 @@ class StreamCard(QFrame):
         header = QHBoxLayout()
         header.setSpacing(4)  # Compact header spacing
 
-        # Pallino status
+        # Status dot
         self._status_dot = QLabel("●")
         self._status_dot.setFont(QFont("Courier", 10))
         self._status_dot.setStyleSheet(f"color: {YELLOW};")
         self._status_dot.setFixedWidth(14)
 
-        # Numero indice (fisso)
+        # Index number
         self._index_label = QLabel(f"#{self.index + 1}")
         self._index_label.setStyleSheet(f"color: {TEXT_DIM}; font-size: 10px; font-family: 'Courier New';")
         self._index_label.setFixedWidth(22)
@@ -2163,34 +1148,7 @@ class StreamCard(QFrame):
         self._name_edit.setPlaceholderText("Stream…")
         self._name_edit.setToolTip(self.url)
         self._name_edit.setFixedHeight(22)  # Compact header
-        self._name_edit.setStyleSheet(f"""
-            QLineEdit {{
-                background: transparent;
-                color: {TEXT};
-                border: none;
-                border-bottom: 1px solid transparent;
-                font-size: 12px;
-                font-family: 'Courier New';
-                font-weight: bold;
-                padding: 2px 4px;
-            }}
-            QLineEdit:hover {{
-                border-bottom: 1px solid {GRAY2};
-            }}
-            QLineEdit:focus {{
-                background: {BG_CARD2};
-                border: 1px solid {ACCENT};
-                border-radius: 3px;
-            }}
-            QToolTip {{
-                background-color: #000000;
-                color: #ffffff;
-                border: 1px solid #3a3f52;
-                padding: 4px 6px;
-                font-family: 'Courier New';
-                font-size: 11px;
-            }}
-        """)
+        self._name_edit.setStyleSheet(self._name_style(TEXT))
         self._name_edit.editingFinished.connect(self._on_name_changed)
 
         # Email button (visible only if email is set)
@@ -2222,7 +1180,7 @@ class StreamCard(QFrame):
         self._listen_btn.setStyleSheet(self._listen_btn_style(False))
         self._listen_btn.clicked.connect(lambda: self.listen_requested.emit(self))
 
-        # Bottone rimozione
+        # Remove button
         remove_btn = QPushButton("✕")
         remove_btn.setObjectName("closeBtn")
         remove_btn.setFixedSize(20, 20)
@@ -2354,6 +1312,37 @@ class StreamCard(QFrame):
         meter_row.addWidget(self._corr_label)
         root.addLayout(meter_row)
 
+    @staticmethod
+    def _name_style(color: str) -> str:
+        return f"""
+            QLineEdit {{
+                background: transparent;
+                color: {color};
+                border: none;
+                border-bottom: 1px solid transparent;
+                font-size: 12px;
+                font-family: 'Courier New';
+                font-weight: bold;
+                padding: 2px 4px;
+            }}
+            QLineEdit:hover {{
+                border-bottom: 1px solid {GRAY2};
+            }}
+            QLineEdit:focus {{
+                background: {BG_CARD2};
+                border: 1px solid {ACCENT};
+                border-radius: 3px;
+            }}
+            QToolTip {{
+                background-color: #000000;
+                color: #ffffff;
+                border: 1px solid #3a3f52;
+                padding: 4px 6px;
+                font-family: 'Courier New';
+                font-size: 11px;
+            }}
+        """
+
     # ── Helpers ───────────────────────────────────────────────────────────────
     def _short_url(self, max_len: int = 42) -> str:
         return self.url if len(self.url) <= max_len else self.url[:max_len - 1] + "…"
@@ -2399,16 +1388,7 @@ class StreamCard(QFrame):
         self._listening = active
         self._listen_btn.setText("||" if active else "▶")
         self._listen_btn.setStyleSheet(self._listen_btn_style(active))
-        # Bordo card evidenziato durante ascolto (preserva bordo allarme rosso se attivo)
-        border_color = RED if self._is_visual_alert else (GREEN if active else GRAY)
-        border_width = "2px" if self._is_visual_alert else "1px"
-        self.setStyleSheet(f"""
-            QFrame#StreamCard {{
-                background: {BG_CARD};
-                border: {border_width} solid {border_color};
-                border-radius: 8px;
-            }}
-        """)
+        self._update_border()
 
     def _on_name_changed(self):
         txt = self._name_edit.text().strip()
@@ -2418,6 +1398,7 @@ class StreamCard(QFrame):
             self._custom_name = ""
         else:
             self._custom_name = txt
+        self._monitor.rename(self.stream_id, self._custom_name)
         self._refresh_name_display()
 
     def _send_email(self):
@@ -2426,368 +1407,109 @@ class StreamCard(QFrame):
             return
         stream_name = self._custom_name or self._short_url()
         # Use configurable email template with safe placeholder substitution
-        subject = _safe_format(CONFIG.email_subject, stream_name=stream_name, stream_url=self.url)
-        body = _safe_format(CONFIG.email_body, stream_name=stream_name, stream_url=self.url)
+        subject = fill_template(CONFIG.email_subject, stream_name=stream_name, stream_url=self.url)
+        body = fill_template(CONFIG.email_body, stream_name=stream_name, stream_url=self.url)
         mailto_url = f"mailto:{self._email}?subject={urllib.parse.quote(subject)}&body={urllib.parse.quote(body)}"
         try:
             webbrowser.open(mailto_url)
         except Exception as e:
             QMessageBox.warning(self, "Email Error", f"Could not open email client:\n{e}")
 
-    # ── Stream ────────────────────────────────────────────────────────────────
-    def _start_stream(self):
-        self._worker = StreamWorker(self.url)
-        self._worker.error_signal.connect(self._on_error)
-        self._worker.status_signal.connect(self._on_status)
-        self._worker.start()
-
+    # ── Monitoring ────────────────────────────────────────────────────────────
     def stop_stream(self):
-        worker = self._worker
-        self._worker = None
-        if worker:
-            worker.stop()
-            # Disconnetti tutti i segnali prima che l'oggetto venga rilasciato
-            try:
-                worker.error_signal.disconnect()
-                worker.status_signal.disconnect()
-            except RuntimeError:
-                pass  # già disconnessi
+        self._monitor.remove(self.stream_id)
 
-    # ── Slots ─────────────────────────────────────────────────────────────────
-    def _on_status(self, status: str):
-        self._status = status
-        colors = {"connecting": YELLOW, "live": GREEN, "stopped": RED}
-        self._status_dot.setStyleSheet(f"color: {colors.get(status, GRAY2)};")
-        
-        if status in ("connecting", "stopped"):
-            self._current_lufs = -999.0
-            self._last_lufs_display = -999.0
-            self._last_corr_display = -999.0
-            self._last_lufs_color = None
-            self._last_corr_color = None
-            dur = (time.monotonic() - self._down_start_time) if self._down_start_time else 0.0
-            dur_str = f" {int(dur // 60):02d}:{int(dur % 60):02d}" if dur >= 1.0 else ""
-            lbl_txt = f"DOWN{dur_str}" if status == "stopped" else f"CONN…{dur_str}"
-            lbl_color = RED if status == "stopped" else YELLOW
-            self._lufs_label.setText(lbl_txt)
-            self._lufs_label.setStyleSheet(f"color: {lbl_color}; font-size: 10px; font-family: 'Courier New'; font-weight: bold;")
-            self._corr_label.setText("Φ ——")
-            self._lufs_bar.setValue(0)
-            self._curve_l.setData([], skipFiniteCheck=True)
-            self._curve_r.setData([], skipFiniteCheck=True)
-            self._spectrum_curve_l.setData([], skipFiniteCheck=True)
-            self._spectrum_curve_r.setData([], skipFiniteCheck=True)
-            if self._worker:
-                with self._worker._state_lock:
-                    self._worker._ui_data_dirty = False
-        elif status == "live":
-            self._in_error = False
-            self._refresh_name_display()
-            self._name_edit.setToolTip(self.url)
-            self._name_edit.setStyleSheet(f"""
-                QLineEdit {{
-                    background: transparent;
-                    color: {TEXT};
-                    border: none;
-                    border-bottom: 1px solid transparent;
-                    font-size: 12px;
-                    font-family: 'Courier New';
-                    font-weight: bold;
-                    padding: 2px 4px;
-                }}
-                QLineEdit:hover {{
-                    border-bottom: 1px solid {GRAY2};
-                }}
-                QLineEdit:focus {{
-                    background: {BG_CARD2};
-                    border: 1px solid {ACCENT};
-                    border-radius: 3px;
-                }}
-                QToolTip {{
-                    background-color: #000000;
-                    color: #ffffff;
-                    border: 1px solid #3a3f52;
-                    padding: 4px 6px;
-                    font-family: 'Courier New';
-                    font-size: 11px;
-                }}
-            """)
-
-    def _on_error(self, msg: str):
-        self._in_error = True
-        self._refresh_name_display()
-        self._name_edit.setToolTip(f"{self.url}\n⚠ {msg}")
-        self._name_edit.setStyleSheet(f"""
-            QLineEdit {{
-                background: transparent;
-                color: {RED};
-                border: none;
-                border-bottom: 1px solid transparent;
-                font-size: 12px;
-                font-family: 'Courier New';
-                font-weight: bold;
-                padding: 2px 4px;
-            }}
-            QLineEdit:hover {{
-                border-bottom: 1px solid {GRAY2};
-            }}
-            QLineEdit:focus {{
-                background: {BG_CARD2};
-                border: 1px solid {ACCENT};
-                border-radius: 3px;
-            }}
-            QToolTip {{
-                background-color: #000000;
-                color: #ffffff;
-                border: 1px solid #3a3f52;
-                padding: 4px 6px;
-                font-family: 'Courier New';
-                font-size: 11px;
+    def _set_border(self, color: str, width: int):
+        if (color, width) == self._last_border:
+            return
+        self._last_border = (color, width)
+        self.setStyleSheet(f"""
+            QFrame#StreamCard {{
+                background: {BG_CARD};
+                border: {width}px solid {color};
+                border-radius: 8px;
             }}
         """)
 
-    def refresh_display(self, current_time: float, metering_std: "MeteringStandard", is_ui_visible: bool = True):
-        """Called by _refresh_all() every frame with pre-computed time and standard."""
-        worker = self._worker
-        if worker is None:
-            return
-
-        has_new_data = False
-        with worker._state_lock:
-            if worker._ui_data_dirty:
-                worker._ui_data_dirty = False
-                has_new_data = True
-                self._display_waveform_l[:] = worker._ui_waveform_l
-                self._display_waveform_r[:] = worker._ui_waveform_r
-                self._display_spec_l[:] = worker._ui_spec_l
-                self._display_spec_r[:] = worker._ui_spec_r
-                lufs = worker._ui_lufs
-                corr = worker._ui_corr
-                fft_updated = worker._ui_fft_updated
-                self._current_lufs = lufs
-            else:
-                lufs = self._current_lufs
-                corr = worker._ui_corr
-                fft_updated = False
-
-        # Check stream dead condition and silence via AudioAnalyzer
-        st_lufs, is_analyzer_sil, is_analyzer_dead = worker.analyzer.get_status(current_time)
-        is_stalled = (
-            is_analyzer_dead or
-            worker._last_chunk_time == 0.0 or
-            (current_time - worker._last_chunk_time) > 3.0
-        )
-        if self._status == "live" and is_stalled:
-            self._current_lufs = -999.0
-            self._last_lufs_display = -999.0
-            self._last_corr_display = -999.0
-            self._last_lufs_color = None
-            self._last_corr_color = None
-            if is_ui_visible:
-                self._curve_l.setData([], skipFiniteCheck=True)
-                self._curve_r.setData([], skipFiniteCheck=True)
-                self._spectrum_curve_l.setData([], skipFiniteCheck=True)
-                self._spectrum_curve_r.setData([], skipFiniteCheck=True)
-
-        # ── Silence & Stream-Down Automated Alert Engine (Decoupled from email switch) ──
-        # Runs unconditionally for all cards, whether UI is visible or email alerts are enabled,
-        # ensuring visual alerts, elapsed timers, and SMTP alerts always maintain correct state.
-        lufs_for_alert = self._current_lufs  # -999.0 when stream has no valid audio yet
-        is_down = (
-            self._status in ("connecting", "stopped") or
-            is_stalled or
-            (lufs_for_alert <= CONFIG.silence_threshold_lufs)
-        )
-
-        if is_down:
-            self._healthy_since = None
-            if not self._is_visual_alert:
-                self._is_visual_alert = True
-                self.setStyleSheet(f"QFrame#StreamCard {{ background: {BG_CARD}; border: 2px solid {RED}; border-radius: 8px; }}")
-
-            if self._down_start_time is None:
-                self._down_start_time = current_time
-                if self._status in ("connecting", "stopped"):
-                    self._down_reason = "Stream Disconnected"
-                elif is_stalled:
-                    self._down_reason = "Stream Stalled (No Audio Packets)"
-                else:
-                    self._down_reason = f"Audio Silence (LUFS <= {CONFIG.silence_threshold_lufs:.1f} dBFS)"
-            elif self._status in ("connecting", "stopped"):
-                self._down_reason = "Stream Disconnected"
-            elif is_stalled:
-                self._down_reason = "Stream Stalled (No Audio Packets)"
-
-            down_duration_sec = current_time - self._down_start_time
-            dur_mins = int(down_duration_sec // 60)
-            dur_secs = int(down_duration_sec % 60)
-            elapsed_str = f"{dur_mins:02d}:{dur_secs:02d}"
-
-            # Visual UI updates for DOWN / SILENCE / STALL with elapsed timer
-            if is_ui_visible:
-                if self._status == "stopped":
-                    txt = f"DOWN {elapsed_str}"
-                elif is_stalled:
-                    txt = f"STALL {elapsed_str}"
-                elif self._status == "connecting":
-                    txt = f"CONN… {elapsed_str}"
-                else:
-                    if lufs_for_alert <= -60:
-                        txt = f"SILENCE {elapsed_str}"
-                    else:
-                        txt = f"SILENCE {elapsed_str} ({lufs_for_alert:+.0f})"
-
-                if self._lufs_label.text() != txt:
-                    self._lufs_label.setText(txt)
-                    self._lufs_bar.setValue(0)
-                    self._corr_label.setText("Φ ——")
-                    self._lufs_label.setToolTip(
-                        f"Status: {self._down_reason}\n"
-                        f"Duration: {dur_mins}m {dur_secs}s\n"
-                        f"Alert threshold: {CONFIG.silence_alert_mins:.0f} min"
-                    )
-                if self._last_lufs_color != RED:
-                    self._last_lufs_color = RED
-                    self._lufs_label.setStyleSheet(
-                        f"color: {RED}; font-size: 10px; font-family: 'Courier New'; font-weight: bold;"
-                    )
-
-            # Automated Email Alert Dispatch (only if enabled in settings)
-            if CONFIG.silence_alerts_enabled:
-                threshold_sec = CONFIG.silence_alert_mins * 60.0
-                cooldown_sec = CONFIG.alert_cooldown_mins * 60.0
-                can_attempt = (
-                    not self._alert_in_flight
-                    and (
-                        self._last_alert_attempt_time is None
-                        or (current_time - self._last_alert_attempt_time) >= cooldown_sec
-                    )
-                )
-
-                if down_duration_sec >= threshold_sec and can_attempt:
-                    self._alert_in_flight = True
-                    self._last_alert_attempt_time = current_time
-                    stream_name = self._custom_name or self._short_url()
-                    alert_key = f"{stream_name}_{self.url}"
-                    self._last_alert_key = alert_key
-                    recipient = ", ".join(filter(None, [self._email, CONFIG.global_alert_email]))
-                    dur_display = f"{dur_mins} minute(s)"
-                    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
-                    reason = self._down_reason
-
-                    subject = _safe_format(
-                        CONFIG.alert_subject,
-                        stream_name=stream_name, stream_url=self.url, reason=reason, down_duration=dur_display, time=now_str
-                    )
-                    body = _safe_format(
-                        CONFIG.alert_body,
-                        stream_name=stream_name, stream_url=self.url, reason=reason, down_duration=dur_display, time=now_str
-                    )
-
-                    # Dispatch via bounded background executor with multi-instance lock & jitter
-                    def _dispatch_alert_worker():
-                        try:
-                            time.sleep(random.uniform(0.05, 0.25))
-                            if AlertLockManager.try_acquire_alert(alert_key, cooldown_sec):
-                                self._alert_sent = True
-                                print(f"[Alert Triggered] Stream '{stream_name}' DOWN for {dur_display} ({reason}). Dispatching SMTP alert...")
-                                send_smtp_email_async(recipient, subject, body)
-                            else:
-                                print(f"[Alert Suppressed] Alert for stream '{stream_name}' already dispatched by sister LoudStream instance.")
-                        finally:
-                            self._alert_in_flight = False
-
-                    _BG_EXECUTOR.submit(_dispatch_alert_worker)
+    def _update_border(self):
+        if self._state in (State.DOWN, State.UNSTABLE):
+            self._set_border(RED, 2)
+        elif self._problem is not None:
+            self._set_border(YELLOW, 2)
         else:
-            # Stream is receiving valid audio above silence threshold
-            if self._healthy_since is None:
-                self._healthy_since = current_time
+            self._set_border(GREEN if self._listening else GRAY, 1)
 
-            # Require 3.0s of continuous healthy audio before declaring full recovery
-            if (current_time - self._healthy_since) >= 3.0:
-                if self._is_visual_alert:
-                    self._is_visual_alert = False
-                    border_color = GREEN if self._listening else GRAY
-                    self.setStyleSheet(f"QFrame#StreamCard {{ background: {BG_CARD}; border: 1px solid {border_color}; border-radius: 8px; }}")
+    def _set_error(self, in_error: bool, message: str):
+        """Mark the name in red, unless the user is editing it."""
+        self._name_edit.setToolTip(f"{self.url}\n⚠ {message}" if in_error else self.url)
+        if in_error != self._in_error and not self._name_edit.hasFocus():
+            self._in_error = in_error
+            self._name_edit.setStyleSheet(self._name_style(RED if in_error else TEXT))
+            self._refresh_name_display()
 
-                if CONFIG.silence_alerts_enabled and self._alert_sent and self._last_alert_key:
-                    stream_name = self._custom_name or self._short_url()
-                    recipient = ", ".join(filter(None, [self._email, CONFIG.global_alert_email]))
-                    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    @staticmethod
+    def _set_label(label: QLabel, text: str, color: str):
+        """Touch the widget only on change: restyling is expensive at 10 frames per second."""
+        if label.text() != text:
+            label.setText(text)
+        if label.property("shown_color") != color:
+            label.setProperty("shown_color", color)
+            label.setStyleSheet(
+                f"color: {color}; font-size: 10px; font-family: 'Courier New'; font-weight: bold;")
 
-                    # Dispatch lock file clear asynchronously to prevent GUI thread disk I/O lag
-                    key_to_clear = self._last_alert_key
-                    _BG_EXECUTOR.submit(AlertLockManager.clear_alert, key_to_clear)
+    def _clear_curves(self):
+        for curve in (self._curve_l, self._curve_r, self._spectrum_curve_l, self._spectrum_curve_r):
+            curve.setData([], [], skipFiniteCheck=True)
 
-                    subject = _safe_format(
-                        CONFIG.recovery_subject,
-                        stream_name=stream_name, stream_url=self.url, time=now_str
-                    )
-                    body = _safe_format(
-                        CONFIG.recovery_body,
-                        stream_name=stream_name, stream_url=self.url, time=now_str
-                    )
-
-                    print(f"[Recovery Triggered] Stream '{stream_name}' RECOVERED. Dispatching SMTP recovery email...")
-                    send_smtp_email_async(recipient, subject, body)
-
-                self._alert_sent = False
-                self._alert_in_flight = False
-                self._last_alert_attempt_time = None
-                self._last_alert_key = ""
-                self._down_start_time = None
-
-        # If UI is not visible (window minimized) or no new audio data arrived, skip curve rendering
-        if not is_ui_visible or not has_new_data:
+    def refresh_display(self, metering_std: "MeteringStandard"):
+        """Show the latest snapshot. All decisions were already taken by the monitor."""
+        snap = self._monitor.snapshot(self.stream_id)
+        if snap is None:
             return
+        self._state, self._problem = snap.state, snap.problem
+        self._update_border()
+        no_signal = snap.problem in (Problem.DISCONNECTED, Problem.STALLED)
+        self._set_error(snap.problem is Problem.DISCONNECTED and bool(snap.error), snap.error)
 
-        # ── Waveform curves (L top, R bottom) ──
-        self._curve_l.setData(_WAVEFORM_X, self._display_waveform_l, skipFiniteCheck=True)
-        self._curve_r.setData(_WAVEFORM_X, self._display_waveform_r, skipFiniteCheck=True)
+        if snap.problem is None:
+            dot = RED if snap.state is State.UNSTABLE else GREEN
+        else:
+            dot = RED if snap.state is State.DOWN else YELLOW
+        self._set_label(self._status_dot, "●", dot)
 
-        # ── Spectrum Analyzer FFT curves ──
-        if fft_updated:
-            _, _, x_axis = _get_fft_cache(worker.sample_rate, 2048)
-            self._spectrum_curve_l.setData(x_axis, self._display_spec_l, skipFiniteCheck=True)
-            self._spectrum_curve_r.setData(x_axis, self._display_spec_r, skipFiniteCheck=True)
+        if snap.problem is not None:
+            minutes, seconds = divmod(int(snap.problem_for), 60)
+            word = {Problem.STALLED: "STALL", Problem.SILENCE: "SILENCE"}.get(
+                snap.problem, "DOWN" if snap.ever_connected or snap.state is State.DOWN else "CONN…")
+            color = RED if snap.state in (State.DOWN, State.UNSTABLE) else YELLOW
+            self._set_label(self._lufs_label, f"{word} {minutes:02d}:{seconds:02d}", color)
+            self._set_label(self._corr_label, "Φ ——", TEXT_DIM)
+            self._lufs_bar.setValue(0)
+            self._lufs_label.setToolTip(
+                f"{snap.problem.value}\nReported after {CONFIG.alert_confirm_seconds} s without interruption")
+        else:
+            lufs, corr = snap.levels.short_term_lufs, snap.levels.correlation
+            self._set_label(self._lufs_label, f"LUFS {lufs:+.1f}", metering_std.get_lufs_color(lufs))
+            self._set_label(self._corr_label, f"Φ {corr:+.2f}", metering_std.get_corr_color(corr))
+            self._lufs_bar.setValue(int(max(0, min(100, (lufs + 60) / 54 * 100))))
+            self._lufs_label.setToolTip(
+                "Unstable: this stream keeps going up and down" if snap.state is State.UNSTABLE else
+                f"Short-term loudness (3 s)\nSilence threshold: {CONFIG.silence_threshold_lufs:.0f} LUFS")
 
-        # ── LUFS & Correlation display (when healthy / not down) ──
-        if not is_down:
-            txt = f"LUFS {lufs:+.1f}"
-            bar_val = int(max(0, min(100, (lufs + 60) / 54 * 100)))
-            color = metering_std.get_lufs_color(lufs)
-            display_lufs = lufs
-
-            corr_color = metering_std.get_corr_color(corr)
-            corr_txt = f"Φ {corr:+.2f}"
-
-            lufs_changed = abs(display_lufs - self._last_lufs_display) >= 0.2 or self._lufs_label.text() != txt
-            corr_changed = abs(corr - self._last_corr_display) >= 0.05 or self._corr_label.text() != corr_txt
-
-            if lufs_changed:
-                self._last_lufs_display = display_lufs
-                self._lufs_label.setText(txt)
-                self._lufs_bar.setValue(bar_val)
-                self._lufs_label.setToolTip(
-                    f"Short-Term LUFS (3s): {txt}\nSilence Threshold: {CONFIG.silence_threshold_lufs:.1f} dBFS"
-                )
-            if corr_changed:
-                self._last_corr_display = corr
-                self._corr_label.setText(corr_txt)
-
-            if color != self._last_lufs_color:
-                self._last_lufs_color = color
-                self._lufs_label.setStyleSheet(
-                    f"color: {color}; font-size: 10px; font-family: 'Courier New'; font-weight: bold;")
-            if corr_color != self._last_corr_color:
-                self._last_corr_color = corr_color
-                self._corr_label.setStyleSheet(
-                    f"color: {corr_color}; font-size: 10px; font-family: 'Courier New'; font-weight: bold;")
+        if no_signal:
+            if self._curves_shown:
+                self._curves_shown = False
+                self._clear_curves()
+        elif self._monitor.copy_display(self.stream_id, self._display):
+            self._curves_shown = True
+            d = self._display
+            self._curve_l.setData(_WAVEFORM_X, d.waveform[0], skipFiniteCheck=True)
+            self._curve_r.setData(_WAVEFORM_X, d.waveform[1], skipFiniteCheck=True)
+            self._spectrum_curve_l.setData(d.spectrum_x, d.spectrum[0], skipFiniteCheck=True)
+            self._spectrum_curve_r.setData(d.spectrum_x, d.spectrum[1], skipFiniteCheck=True)
 
 
-
-
-# ── Filtro eventi Windows per rilevare sblocco sessione ───────────────────────
+# ── Windows event filter: session unlock ───────────────────────
 WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, WTS_SESSION_LOCK = 0x02B1, 0x8, 0x7
 NOTIFY_FOR_THIS_SESSION = 0
 
@@ -2811,11 +1533,12 @@ class SessionNotificationFilter(QAbstractNativeEventFilter):
         return False, 0
 
 
-# ── Finestra principale ───────────────────────────────────────────────────────
+# ── Main window ───────────────────────────────────────────────────────
 class MainWindow(QMainWindow):
-    MAX_STREAMS = 16
+    MAX_STREAMS = MAX_STREAMS
 
-    def __init__(self, preset_name: str | None = None):
+    def __init__(self, monitor: Monitor, settings_store: SettingsStore, data_dir: Path,
+                 preset_name: str | None = None):
         super().__init__()
         self.setWindowTitle("LoudStream")
         self.setMinimumSize(1100, 700)
@@ -2823,9 +1546,11 @@ class MainWindow(QMainWindow):
         self._active_player: AudioPlayer | None = None
         self._active_card:  StreamCard  | None = None
 
-        # Cartella preset: dentro customization/
-        self._preset_dir = _CUSTOMIZATION_DIR / "presets"
+        self._monitor = monitor
+        self._settings_store = settings_store
+        self._preset_dir = data_dir / "presets"
         self._preset_dir.mkdir(parents=True, exist_ok=True)
+        self._next_health_check = 0.0
 
         self._build_ui()
         self._refresh_preset_list()
@@ -2834,61 +1559,42 @@ class MainWindow(QMainWindow):
         self._timer.timeout.connect(self._refresh_all)
         self._timer.start(CONFIG.refresh_ms)
 
-        # ── Registrazione notifiche sessione Windows ──────────────────────
-        # Rileva sblocco schermo/stand-by per forzare refresh waveform
+        # ── Windows session notifications ──────────────────────
+        # Redraw waveforms after unlocking the screen or waking up
         self._session_filter = None
         self._wts_registered = False
         if IS_WINDOWS:
             try:
-                # Installa filtro eventi nativo
+                # Install the native event filter
                 self._session_filter = SessionNotificationFilter(self._on_session_unlock)
                 QApplication.instance().installNativeEventFilter(self._session_filter)
                 
-                # Registra la finestra per ricevere WM_WTSSESSION_CHANGE
+                # Register the window for WM_WTSSESSION_CHANGE
                 hwnd = int(self.winId())
                 wtsapi32 = ctypes.windll.wtsapi32
                 if wtsapi32.WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION):
                     self._wts_registered = True
             except Exception:
-                pass  # Non critico: l'app funziona comunque
+                pass  # Not critical: only redrawing is affected
 
-        # Carica il preset se specificato da command line, altrimenti carica default.csv
-        loaded = False
-        if preset_name:
-            path = Path(preset_name)
-            if path.exists() and path.is_file():
-                self._load_preset_file(path, silent=True)
-                loaded = True
-            else:
-                possible_paths = [
-                    self._preset_dir / preset_name,
-                    self._preset_dir / f"{preset_name}.csv"
-                ]
-                for p in possible_paths:
-                    if p.exists() and p.is_file():
-                        self._load_preset_file(p, silent=True)
-                        loaded = True
-                        break
-                
-                if not loaded:
-                    for f in self._preset_files():
-                        if f.stem.lower() == preset_name.lower():
-                            self._load_preset_file(f, silent=True)
-                            loaded = True
-                            break
+        self._startup_messages = list(settings_store.warnings)
+        path = self._find_preset(preset_name) if preset_name else None
+        if preset_name and path is None:
+            self._startup_messages.append(f"Preset '{preset_name}' was not found; the default was loaded.")
+        path = path or self._find_preset("default")
+        if path:
+            self._load_preset_file(path, startup=True)
+        if self._startup_messages:
+            # Shown after start: monitoring is already running and does not wait for the answer
+            QTimer.singleShot(0, lambda: QMessageBox.warning(
+                self, "LoudStream", "\n\n".join(self._startup_messages)))
 
-            if not loaded:
-                print(f"Warning: Preset '{preset_name}' not found. Falling back to default preset.", file=sys.stderr)
-
-        if not loaded:
-            default = self._preset_dir / "default.csv"
-            if default.exists():
-                self._load_preset_file(default, silent=True)
-            else:
-                for f in self._preset_files():
-                    if f.stem.lower() == "default":
-                        self._load_preset_file(f, silent=True)
-                        break
+    def _find_preset(self, name: str) -> Path | None:
+        """Accept a file path or the name of a preset, ignoring case and extension."""
+        if Path(name).is_file():
+            return Path(name)
+        wanted = name.lower().removesuffix(".csv")
+        return next((f for f in self._preset_files() if f.stem.lower() == wanted), None)
 
     def _build_ui(self):
         self.setStyleSheet(f"""
@@ -2936,11 +1642,11 @@ class MainWindow(QMainWindow):
         top.setSpacing(10)
         top.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
-        # ── Colonna sinistra: titolo + indicatori ──
+        # ── Left column: title + indicators ──
         left_col = QVBoxLayout()
         left_col.setSpacing(1)
 
-        title = QLabel("LoudStream v1.1")
+        title = QLabel(f"LoudStream v{__version__.rpartition('.')[0]}")
         title.setStyleSheet(f"color: {ACCENT}; font-size: 16px; font-family: 'Courier New'; font-weight: bold; letter-spacing: 2px;")
 
         # Author attribution
@@ -2948,7 +1654,7 @@ class MainWindow(QMainWindow):
         author_label.setStyleSheet(f"color: {TEXT_DIM}; font-size: 14px; font-family: 'Courier New'; font-style: italic;")
 
         # Metering standard indicator
-        self._metering_std_label = QLabel(f"📊 {CURRENT_METERING_STANDARD}")
+        self._metering_std_label = QLabel(f"📊 {get_current_metering_standard().name}")
         std = get_current_metering_standard()
         self._metering_std_label.setToolTip(
             f"Active Metering Standard: {std.name}\n"
@@ -2962,7 +1668,7 @@ class MainWindow(QMainWindow):
         left_col.addWidget(author_label)
         left_col.addWidget(self._metering_std_label)
 
-        # Area testo multi-URL
+        # Multi-URL text area
         self._url_input = QTextEdit()
         self._url_input.setPlaceholderText(
             "Paste one or more URLs…"
@@ -2983,7 +1689,7 @@ class MainWindow(QMainWindow):
             QTextEdit:focus {{ border-color: {ACCENT}; }}
         """)
 
-        # Colonna Aggiungi Stream + counter
+        # Add button + counter
         add_col = QVBoxLayout()
         add_col.setSpacing(2)
 
@@ -2999,7 +1705,7 @@ class MainWindow(QMainWindow):
         add_col.addWidget(self._add_btn)
         add_col.addWidget(self._count_label)
 
-        # Pulsante opzioni
+        # Options button
         options_btn = QPushButton("⚙")
         options_btn.setFixedHeight(54)  # Match URL input
         options_btn.setFixedWidth(70)
@@ -3051,13 +1757,13 @@ class MainWindow(QMainWindow):
         top.addWidget(quit_btn)
         main_layout.addLayout(top)
 
-        # ── Separatore ──
+        # ── Separator ──
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
         sep.setStyleSheet(f"color: {GRAY};")
         main_layout.addWidget(sep)
 
-        # ── Barra preset ─────────────────────────────────────────────────────
+        # ── Preset bar ─────────────────────────────────────────────────────
         preset_bar = QHBoxLayout()
         preset_bar.setSpacing(6)
 
@@ -3134,7 +1840,12 @@ class MainWindow(QMainWindow):
         preset_bar.addStretch()
         main_layout.addLayout(preset_bar)
 
-        # ── Scroll area con grid ──
+        # ── Email alert status ──
+        self._mail_status = QLabel()
+        self._mail_status.setWordWrap(True)
+        main_layout.addWidget(self._mail_status)
+
+        # ── Scroll area with grid ──
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -3146,7 +1857,7 @@ class MainWindow(QMainWindow):
 
         main_layout.addWidget(self._scroll, 1)
 
-        # ── Hint iniziale ──
+        # ── Initial hint ──
         self._hint = QLabel(
             "No active streams.\n"
             "Paste URLs above or load a CSV preset."
@@ -3155,13 +1866,13 @@ class MainWindow(QMainWindow):
         self._hint.setStyleSheet(f"color: {TEXT_DIM}; font-size: 16px; line-height: 1.8;")
         self._grid.addWidget(self._hint, 0, 0, 1, 4)
 
-    # ── Preset: utilità CSV ───────────────────────────────────────────────────
+    # ── Presets: CSV helpers ───────────────────────────────────────────────────
     def _preset_files(self) -> list[Path]:
-        """Ritorna i file CSV nella cartella preset, ordinati per nome."""
+        """CSV files in the presets folder, sorted by name."""
         return sorted(self._preset_dir.glob("*.csv"))
 
     def _refresh_preset_list(self):
-        """Aggiorna il QComboBox con i file nella cartella presets/."""
+        """Refill the preset list from the presets folder."""
         self._preset_combo.clear()
         files = self._preset_files()
         if not files:
@@ -3178,67 +1889,48 @@ class MainWindow(QMainWindow):
             return None
         return self._preset_combo.itemData(idx)
 
-    def _load_preset_file(self, path: Path, replace: bool = False, silent: bool = False):
-        """Legge un CSV nome,url,email e aggiunge gli stream (o sostituisce se replace=True)."""
+    def _load_preset_file(self, path: Path, replace: bool = False, startup: bool = False):
+        """Add the streams of a CSV file, or replace the current ones."""
+        already = frozenset() if replace else frozenset(c.url for c in self._cards)
         try:
-            with open(path, newline="", encoding="utf-8") as f:
-                reader = csv.reader(f)
-                rows = []
-                for r in reader:
-                    if len(r) >= 2 and _is_valid_stream_url(r[1]):
-                        name = r[0].strip()
-                        if name.startswith("'") and len(name) > 1 and name[1] in ('=', '+', '-', '@', '\t', '\r'):
-                            name = name[1:]
-                        url = r[1].strip()
-                        email = r[2].strip() if len(r) >= 3 else ""
-                        rows.append((name, url, email))
-        except Exception as e:
-            if not silent:
-                QMessageBox.critical(self, "Preset read error", str(e))
+            report = load_preset(path, self.MAX_STREAMS - len(already), already)
+        except (OSError, ValueError) as e:
+            if startup:
+                self._startup_messages.append(f"Preset '{path.name}' could not be read: {e}")
             else:
-                print(f"Preset read error for '{path}': {e}", file=sys.stderr)
+                QMessageBox.critical(self, "Preset read error", str(e))
             return
 
-        if not rows:
-            return
-
-        if replace:
+        if replace and report.streams:
             self._close_all_streams()
+        self._add_cards(report.streams)
+        self._preset_combo.setCurrentIndex(max(0, self._preset_combo.findText(path.stem)))
 
-        added = skipped = 0
-        for name, url, email in rows:
-            if len(self._cards) >= self.MAX_STREAMS:
-                skipped += 1
-                continue
-            if any(c.url == url for c in self._cards):
-                skipped += 1
-                continue
-            idx = len(self._cards)
-            card = StreamCard(url, idx, self._grid_container, email=email,
-                             stagger_delay_ms=added * 250, name=name)
+        problems = report.problems
+        if not report.streams and not problems and not startup:
+            problems = ["No streams found. Expected columns: name, url, email."]
+        if problems:
+            text = f"{path.name}: {len(report.streams)} streams loaded.\n\n" + "\n".join(problems[:20])
+            if len(problems) > 20:
+                text += f"\n… and {len(problems) - 20} more"
+            if startup:
+                self._startup_messages.append(text)
+            else:
+                QMessageBox.warning(self, "Preset loaded with problems", text)
+
+    def _add_cards(self, streams: list[PresetStream]):
+        for n, stream in enumerate(streams):
+            card = StreamCard(self._monitor, stream, len(self._cards), self._grid_container, delay_ms=n * 250)
             card.remove_requested.connect(self._remove_card)
             card.listen_requested.connect(self._on_listen_requested)
             self._cards.append(card)
-            added += 1
-
-        if added:
-            if self._hint.isVisible():
-                self._hint.hide()
+        if streams:
+            self._hint.hide()
             self._relayout()
             self._update_count()
 
-        # Seleziona il preset nel combo
-        for i in range(self._preset_combo.count()):
-            if self._preset_combo.itemData(i) == path:
-                self._preset_combo.setCurrentIndex(i)
-                break
-
-        if skipped and not silent:
-            QMessageBox.information(self, "Preset loaded",
-                                    f"✓ {added} streams added, {skipped} skipped (duplicates or limit reached).")
-
     def _close_all_streams(self):
-        """Ferma e rimuove tutti gli stream attivi."""
+        """Stop and remove all streams."""
         self._stop_listening()
         for card in self._cards:
             card.stop_stream()
@@ -3250,32 +1942,23 @@ class MainWindow(QMainWindow):
         self._update_count()
 
     def _save_preset_to(self, path: Path):
-        """Salva nome+url+email di tutti gli stream attivi nel file indicato."""
+        """Save name, url and email of all streams."""
         if not self._cards:
             QMessageBox.warning(self, "No streams", "There are no active streams to save.")
             return
         try:
-            with open(path, "w", newline="", encoding="utf-8") as f:
-                writer = csv.writer(f)
-                writer.writerow(["nome", "url", "email"])   # intestazione
-                for card in self._cards:
-                    name = card._custom_name or card._name_edit.text().lstrip("⚠").strip()
-                    writer.writerow([_sanitize_csv_cell(name), _sanitize_csv_cell(card.url), _sanitize_csv_cell(card._email)])
+            save_preset(path, [card.stream for card in self._cards])
             self._refresh_preset_list()
-            # Seleziona il preset appena salvato nel combo
-            for i in range(self._preset_combo.count()):
-                if self._preset_combo.itemData(i) == path:
-                    self._preset_combo.setCurrentIndex(i)
-                    break
+            self._preset_combo.setCurrentIndex(max(0, self._preset_combo.findText(path.stem)))
         except Exception as e:
             QMessageBox.critical(self, "Save error", str(e))
 
-    # ── Preset: azioni bottoni ────────────────────────────────────────────────
+    # ── Presets: button actions ────────────────────────────────────────────────
     def _preset_load(self):
         path = self._selected_preset_path()
         if not path:
             return
-        # Se ci sono stream attivi, chiedi conferma e sostituisci
+        # Ask before replacing active streams
         if self._cards:
             reply = QMessageBox.question(
                 self, "Confirm",
@@ -3285,11 +1968,11 @@ class MainWindow(QMainWindow):
             if reply == QMessageBox.StandardButton.Yes:
                 self._load_preset_file(path, replace=True)
         else:
-            # Nessuno stream attivo, carica direttamente
+            # Nothing to replace, load directly
             self._load_preset_file(path, replace=False)
 
     def _preset_save(self):
-        """Sovrascrive il preset selezionato, oppure chiede nome se nessuno selezionato."""
+        """Overwrite the selected preset, or ask for a name."""
         path = self._selected_preset_path()
         if path:
             self._save_preset_to(path)
@@ -3304,7 +1987,7 @@ class MainWindow(QMainWindow):
         )
         if not ok or not name.strip():
             return
-        # Sanitizza il nome file prevenendo path traversal
+        # Make a safe file name that cannot leave the presets folder
         safe = re.sub(r"[^\w\-. ]", "_", name.strip()).lstrip(". ")
         if not safe:
             safe = "preset"
@@ -3342,47 +2025,37 @@ class MainWindow(QMainWindow):
             self._load_preset_file(Path(path_str), replace=False)
 
     def _add_streams(self):
-        """Aggiunge uno o più URL dalla textarea (separati da newline, virgola o spazio)."""
+        """Add the URLs from the text area (separated by newline, comma or space)."""
         raw = self._url_input.toPlainText().strip()
         if not raw:
             return
 
-        # Split flessibile: newline, virgola, o spazio con validazione scheme
+        # Split on newline, comma or space and validate
         candidates = re.split(r"[\n,\s]+", raw)
-        urls = [u.strip() for u in candidates if _is_valid_stream_url(u.strip())]
+        urls = [u.strip() for u in candidates if is_valid_stream_url(u)]
 
         if not urls:
             QMessageBox.warning(self, "Invalid URLs", "No HTTP/HTTPS URL detected.")
             return
 
-        added = 0
+        accepted = []
         skipped_dup = []
         skipped_limit = []
 
         for url in urls:
-            if len(self._cards) >= self.MAX_STREAMS:
-                skipped_limit.append(url)
-                continue
-            if any(c.url == url for c in self._cards):
+            if any(c.url == url for c in self._cards) or url in accepted:
                 skipped_dup.append(url)
-                continue
+            elif len(self._cards) + len(accepted) >= self.MAX_STREAMS:
+                skipped_limit.append(url)
+            else:
+                accepted.append(url)
 
-            idx = len(self._cards)
-            card = StreamCard(url, idx, self._grid_container,
-                             stagger_delay_ms=added * 250)
-            card.remove_requested.connect(self._remove_card)
-            card.listen_requested.connect(self._on_listen_requested)
-            self._cards.append(card)
-            added += 1
-
-        if added > 0:
+        added = len(accepted)
+        if added:
             self._url_input.clear()
-            if self._hint.isVisible():
-                self._hint.hide()
-            self._relayout()
-            self._update_count()
+            self._add_cards([PresetStream("", url) for url in accepted])
 
-        # Feedback sintetico
+        # Short feedback
         msgs = []
         if added:
             msgs.append(f"✓ {added} streams added.")
@@ -3396,7 +2069,7 @@ class MainWindow(QMainWindow):
     def _remove_card(self, card: StreamCard):
         if card not in self._cards:
             return
-        # Se la card rimossa era in ascolto, ferma il player
+        # Stop the preview if it belongs to this card
         if card is self._active_card:
             self._stop_listening()
         card.stop_stream()
@@ -3495,21 +2168,42 @@ class MainWindow(QMainWindow):
         self._add_btn.setEnabled(n < self.MAX_STREAMS)
 
     def _refresh_all(self):
-        # Compute monotonic time and metering standard ONCE per frame, shared across all cards
         now = time.monotonic()
+        if now >= self._next_health_check:
+            self._next_health_check = now + 1.0
+            self._show_mail_status()
+        if self.isMinimized():
+            return  # monitoring runs in its own thread and is not affected
         std = get_current_metering_standard()
         for card in self._cards:
-            card.refresh_display(now, std, is_ui_visible=card.isVisible())
+            try:
+                card.refresh_display(std)
+            except Exception:
+                log.exception("Could not refresh the card of '%s'", card.url)
+
+    def _show_mail_status(self):
+        health = self._monitor.health
+        if health.error:
+            waiting = f" ({health.pending} waiting, retried automatically)" if health.pending else ""
+            text, color = f"⚠ ALERT EMAILS ARE FAILING: {health.error}{waiting}", RED
+        elif CONFIG.smtp_enabled and CONFIG.silence_alerts_enabled:
+            text, color = "✉ Email alerts: ON while LoudStream is open", TEXT_DIM
+        else:
+            text, color = "✉ Email alerts: OFF", TEXT_DIM
+        if self._mail_status.text() != text:
+            self._mail_status.setText(text)
+            self._mail_status.setStyleSheet(f"color: {color}; font-size: 13px; font-family: 'Courier New';")
 
     def _show_options(self):
-        """Mostra il dialog delle opzioni."""
-        dialog = OptionsDialog(self)
+        """Show the options dialog."""
+        dialog = OptionsDialog(self._settings_store, self)
         dialog.config_changed.connect(self._on_config_changed)
         dialog.exec()
     
     def _on_config_changed(self):
         """Called when configuration is changed."""
         self._timer.setInterval(CONFIG.refresh_ms)
+        self._monitor.configure(CONFIG)
         metering_std = get_current_metering_standard()
         
         # Update the metering standard label in the UI
@@ -3532,24 +2226,19 @@ class MainWindow(QMainWindow):
             f"Standard Metering: {metering_std.name}\n"
             f"Target LUFS: {metering_std.lufs_target:+.0f}  |  "
             f"Φ warning: < {metering_std.corr_warning:.1f}\n\n"
-            f"Display and alert settings apply immediately."
+            f"Problems are reported after {CONFIG.alert_confirm_seconds} s."
         )
 
     def _on_session_unlock(self):
         QTimer.singleShot(200, self._force_refresh_waveforms)
     
     def _force_refresh_waveforms(self):
-        now = time.monotonic()
-        std = get_current_metering_standard()
         for card in self._cards:
-            try:
-                card._plot.repaint()
-                card.refresh_display(now, std, is_ui_visible=card.isVisible())
-            except Exception:
-                pass
+            card._plot.repaint()
+        self._refresh_all()
 
     def closeEvent(self, event):
-        # ── Deregistra notifiche sessione Windows ─────────────────────────
+        # ── Unregister Windows session notifications ─────────────────────────
         if IS_WINDOWS and self._wts_registered:
             try:
                 hwnd = int(self.winId())
@@ -3565,25 +2254,28 @@ class MainWindow(QMainWindow):
         
         self._timer.stop()
         self._stop_listening()
-        for card in self._cards:
-            card.stop_stream()
-        # Ultima rete di sicurezza: killa qualsiasi ffplay ancora in vita
+        self._monitor.stop()
+        # Last safety net: no ffplay may outlive the window
         kill_all_ffplay()
         event.accept()
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
-def preboot_log():
-    sep = "=" * 60
-    print(f"{sep}\n  STREAM AUDIO MONITOR - System Info\n{sep}")
-    print(f"  Python:     {platform.python_version()} ({platform.python_implementation()})")
-    print(f"  Sistema:    {platform.system()} {platform.release()}")
-    print(f"  Macchina:   {platform.machine()}")
-    print(f"  Processore: {platform.processor() or 'N/A'}")
-    ffmpeg_ok = "✓" if _find_binary("ffmpeg") else "✗ NON TROVATO"
-    ffplay_ok = "✓" if _find_binary("ffplay") else "✗ NON TROVATO"
-    print(f"  ffmpeg:     {ffmpeg_ok}  |  ffplay: {ffplay_ok}")
-    print(f"{sep}\n")
+def _log_system_info():
+    log.info("LoudStream %s, Python %s, %s %s %s", __version__, platform.python_version(),
+             platform.system(), platform.release(), platform.machine())
+    if not _find_binary("ffplay"):
+        log.warning("ffplay not found: audio preview will not work")
+
+
+def _open_alert_store(data_dir: Path, messages: list[str]) -> AlertStore:
+    try:
+        return AlertStore(data_dir / "alerts.db")
+    except Exception as exc:
+        log.exception("Alert storage not usable")
+        messages.append(f"The alert storage in {data_dir} cannot be used ({exc}).\n"
+                        "Alerts work, but unsent emails will be lost when LoudStream closes.")
+        return AlertStore(Path(tempfile.mkdtemp(prefix="loudstream-")) / "alerts.db")
 
 
 def main():
@@ -3591,7 +2283,7 @@ def main():
     parser.add_argument(
         "-p", "--preset",
         dest="preset",
-        help="Name of the preset (in customization/presets/, with or without .csv extension) or path to a CSV file to load on startup"
+        help="Name of the preset (saved in LoudStream, with or without .csv extension) or path to a CSV file to load on startup"
     )
     parser.add_argument(
         "preset_pos",
@@ -3601,6 +2293,23 @@ def main():
     )
     args, unknown = parser.parse_known_args()
     preset_arg = args.preset or args.preset_pos
+
+    global CONFIG
+    data_dir = user_data_dir()
+    _setup_logging(data_dir)
+    _log_system_info()
+    if IS_WINDOWS:
+        # Lets the installer detect a running LoudStream. Freed by Windows when the process ends.
+        ctypes.windll.kernel32.CreateMutexW(None, False, "LoudStreamMutex")
+    try:
+        # v1.1 kept user data next to the program, or in a "customization" subfolder if read-only
+        migrate_v11(data_dir, [data_dir / "customization", _bundled("customization")])
+    except OSError:
+        log.exception("Could not copy the data of version 1.1")
+    settings_store = SettingsStore(data_dir / "settings.json")
+    CONFIG = settings_store.load()
+    store = _open_alert_store(data_dir, settings_store.warnings)
+    monitor = Monitor(CONFIG, store, Notifier(store, smtp_config(CONFIG)))
 
     app = QApplication(sys.argv)
     app.setApplicationName("LoudStream")
@@ -3615,7 +2324,7 @@ def main():
             app.setWindowIcon(QIcon(str(icon_candidate)))
             break
 
-    # Dark palette globale
+    # Global dark palette
     palette = QPalette()
     palette.setColor(QPalette.ColorRole.Window, QColor(BG_DARK))
     palette.setColor(QPalette.ColorRole.WindowText, QColor(TEXT))
@@ -3626,11 +2335,11 @@ def main():
     palette.setColor(QPalette.ColorRole.Highlight, QColor(ACCENT2))
     app.setPalette(palette)
 
-    win = MainWindow(preset_name=preset_arg)
+    monitor.start()
+    win = MainWindow(monitor, settings_store, data_dir, preset_name=preset_arg)
     win.show()
     sys.exit(app.exec())
 
 
 if __name__ == "__main__":
-    preboot_log()
     main()

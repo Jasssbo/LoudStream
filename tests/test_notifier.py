@@ -1,11 +1,7 @@
-import email
 import smtplib
-import socket
 from email import policy
 
 import pytest
-from aiosmtpd.controller import Controller
-from aiosmtpd.smtp import AuthResult
 
 from loudstream_core.notifier import (
     Delivery,
@@ -17,43 +13,6 @@ from loudstream_core.notifier import (
     split_recipients,
 )
 from loudstream_core.store import AlertStore, NewMail
-
-
-class Mailbox:
-    def __init__(self):
-        self.messages, self.refuse, self.drop_on_quit = [], {}, False
-
-    async def handle_RCPT(self, server, session, envelope, address, options):
-        if address in self.refuse:
-            return self.refuse[address]
-        envelope.rcpt_tos.append(address)
-        return "250 OK"
-
-    async def handle_DATA(self, server, session, envelope):
-        message = email.message_from_bytes(envelope.content, policy=policy.default)
-        self.messages.append((envelope.rcpt_tos, message))
-        return "250 OK"
-
-    async def handle_QUIT(self, server, session, envelope):
-        if self.drop_on_quit:
-            server.transport.abort()
-        return "221 Bye"
-
-
-@pytest.fixture
-def server():
-    box = Mailbox()
-    controller = Controller(
-        box, hostname="127.0.0.1", port=0, auth_require_tls=False,
-        authenticator=lambda s, ses, env, mech, data: AuthResult(
-            success=data.password == b"right", handled=False))
-    # aiosmtpd needs a fixed port to probe itself; ask the system for a free one.
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        controller.port = s.getsockname()[1]
-    controller.start()
-    yield box, SmtpConfig(True, "127.0.0.1", controller.port, "none", sender="monitor@radio.it")
-    controller.stop()
 
 
 @pytest.fixture

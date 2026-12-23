@@ -9,6 +9,7 @@ import math
 import random
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass
 
 import av
@@ -143,7 +144,7 @@ class StreamWorker:
 
     # ── connection ───────────────────────────────────────────────────────────
     def _run(self, delay: float) -> None:
-        failures = 0
+        failures, logged = 0, ""
         self._stop.wait(delay)
         while not self._stop.is_set():
             self._live_since = None
@@ -162,7 +163,9 @@ class StreamWorker:
             if self._live_since is not None and last_audio - self._live_since >= _STABLE_CONNECTION_SEC:
                 failures = 0
             wait = reconnect_delay(failures)
-            log.warning("Stream connection lost (%s); retry in %.0fs", message, wait)
+            if message != logged or self._live_since is not None:  # not once per retry, for days
+                logged = message
+                log.warning("%s: %s; retrying", urllib.parse.urlsplit(self.url).hostname, message)
             failures += 1
             self._stop.wait(wait)
         with self._lock:

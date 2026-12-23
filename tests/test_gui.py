@@ -1,0 +1,152 @@
+"""The real window with a real stream and a real mail server."""
+
+import os
+import subprocess
+import sys
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from fakes import wait_for  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+
+import LoudStream  # noqa: E402
+from loudstream_core.alerts import State  # noqa: E402
+from loudstream_core.monitor import Monitor, smtp_config  # noqa: E402
+from loudstream_core.notifier import Notifier  # noqa: E402
+from loudstream_core.settings import Settings, SettingsStore  # noqa: E402
+from loudstream_core.store import AlertStore  # noqa: E402
+
+
+@pytest.fixture
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def make_window(app, tmp_path, monkeypatch):
+    shown, windows = [], []
+    for kind in ("warning", "information", "critical"):
+        monkeypatch.setattr(QMessageBox, kind, lambda parent, title, text, *a: shown.append(text))
+
+    def make(settings=None, preset=None):
+        monkeypatch.setattr(LoudStream, "CONFIG", settings or Settings())
+        store = AlertStore(tmp_path / "alerts.db")
+        monitor = Monitor(LoudStream.CONFIG, store, Notifier(store, smtp_config(LoudStream.CONFIG)))
+        monitor.start()
+        w = LoudStream.MainWindow(monitor, SettingsStore(tmp_path / "settings.json"), tmp_path, preset)
+        w.messages = shown
+        w.show()
+        windows.append(w)
+        return w
+    yield make
+    for w in windows:
+        w.close()
+
+
+def until(app, condition, timeout=30):
+    def step():
+        app.processEvents()
+        return condition()
+    return wait_for(step, timeout)
+
+
+def test_outage_reaches_the_inbox_and_the_screen(app, make_window, station, server, tmp_path):
+    box, cfg = server
+    (tmp_path / "presets").mkdir()
+    (tmp_path / "presets" / "Default.csv").write_text(f"name;url;email\nRadio;{station.url};tech@radio.it\n")
+    w = make_window(Settings(smtp_enabled=True, smtp_host=cfg.host, smtp_port=cfg.port, smtp_security="none",
+                             smtp_from="m@radio.it", alert_confirm_seconds=10))
+    [card] = w._cards
+    assert until(app, lambda: card._state is State.UP and card._lufs_label.text().startswith("LUFS"))
+    assert "ON" in w._mail_status.text()
+
+    station.mode = "silence"
+    assert until(app, lambda: "SILENCE" in card._lufs_label.text())
+    assert box.messages == []
+    assert until(app, lambda: len(box.messages) == 1)
+    assert card._state is State.DOWN and LoudStream.RED in card.styleSheet()
+
+    station.mode = "tone"
+    assert until(app, lambda: len(box.messages) == 2)
+    assert card._state is State.UP
+    (to, down), (_, up) = box.messages
+    assert to == ["tech@radio.it"]
+    assert "DOWN" in down["Subject"] and "Audio silence" in down.get_content()
+    assert "RECOVERED" in up["Subject"]
+
+
+def test_failing_mail_server_is_shown(app, make_window):
+    w = make_window(Settings(smtp_enabled=True, smtp_host="127.0.0.1", smtp_port=1, smtp_security="none",
+                             smtp_from="m@radio.it", global_alert_email="a@x.it", alert_confirm_seconds=10))
+    w._url_input.setPlainText("http://127.0.0.1:1/offline")
+    w._add_streams()
+    assert until(app, lambda: "FAILING" in w._mail_status.text())
+    assert w._cards[0]._in_error
+
+
+def test_preset_problems_are_shown_at_startup(app, make_window, tmp_path):
+    (tmp_path / "presets").mkdir()
+    (tmp_path / "presets" / "default.csv").write_text("name,url,email\nBad,htp://x,\n")
+    w = make_window(preset="missing")
+    assert until(app, lambda: w.messages, 3)
+    assert "missing" in w.messages[0] and "Bad" in w.messages[0]
+
+
+def test_options_round_trip(app, make_window, tmp_path):
+    w = make_window()
+    dialog = LoudStream.OptionsDialog(w._settings_store, w)
+    dialog.config_changed.connect(w._on_config_changed)
+    dialog._smtp_enabled_chk.setChecked(True)
+    dialog._smtp_host_edit.setText("mail.radio.it")
+    dialog._smtp_user_edit.setText("apikey")
+    dialog._apply()
+    assert "From" in w.messages[-1] and not (tmp_path / "settings.json").exists()
+    dialog._smtp_from_edit.setText("m@radio.it")
+    dialog._smtp_pass_edit.setText("secret")
+    dialog._smtp_security_combo.setCurrentIndex(1)
+    dialog._confirm_spin.setValue(45)
+    dialog._apply()
+    saved = SettingsStore(tmp_path / "settings.json").load()
+    assert (saved.smtp_port, saved.smtp_security, saved.smtp_pass) == (587, "starttls", "secret")
+    assert w._monitor._settings.alert_confirm_seconds == LoudStream.CONFIG.alert_confirm_seconds == 45
+
+
+def test_test_email_button(app, make_window, server):
+    box, cfg = server
+    w = make_window(Settings(smtp_host=cfg.host, smtp_port=cfg.port, smtp_security="none",
+                             smtp_from="m@radio.it", global_alert_email="a@x.it, b@x.it"))
+    dialog = LoudStream.OptionsDialog(w._settings_store, w)
+    dialog._test_smtp_connection()
+    assert until(app, lambda: w.messages, 10)
+    assert "successfully" in w.messages[0] and box.messages[0][0] == ["a@x.it", "b@x.it"]
+
+
+def test_cards_can_be_added_listened_removed(app, make_window, station):
+    w = make_window()
+    w._url_input.setPlainText(f"{station.url} {station.url} {station.url}?2 ftp://no")
+    w._add_streams()
+    assert len(w._cards) == 2 and "already present" in w.messages[0]
+    w._cards[0].set_listening(True)
+    w._cards[0]._name_edit.setText("New name")
+    w._cards[0]._on_name_changed()
+    w._save_preset_to(w._preset_dir / "mine.csv")
+    w._remove_card(w._cards[0])
+    w._load_preset_file(w._preset_dir / "mine.csv", replace=True)
+    assert [c._custom_name for c in w._cards] == ["New name", ""]
+
+
+def test_error_in_a_slot_does_not_end_the_program(tmp_path):
+    """PyQt6 aborts the process unless an excepthook is installed."""
+    code = ("import LoudStream, pathlib, sys\n"
+            "from PyQt6.QtCore import QCoreApplication, QTimer\n"
+            f"LoudStream._setup_logging(pathlib.Path({str(tmp_path)!r}))\n"
+            "app = QCoreApplication([])\n"
+            "QTimer.singleShot(0, lambda: 1 / 0)\n"
+            "QTimer.singleShot(200, lambda: app.exit(7))\n"
+            "sys.exit(app.exec())")
+    done = subprocess.run([sys.executable, "-c", code], cwd=os.path.dirname(LoudStream.__file__),
+                          capture_output=True, timeout=60)
+    assert done.returncode == 7
+    assert "ZeroDivisionError" in (tmp_path / "logs" / "loudstream.log").read_text()

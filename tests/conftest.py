@@ -2,6 +2,7 @@ import sys
 import types
 
 import pytest
+from fakes import server, station  # noqa: F401 - shared fixtures
 
 
 @pytest.fixture(autouse=True)
