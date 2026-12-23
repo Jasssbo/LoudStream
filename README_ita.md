@@ -1,101 +1,83 @@
 # LoudStream
 
-Monitor audio stereo in tempo reale per stream HTTP (MP3/AAC), progettato specificamente per emittenti Radio e WebRadio.
-Monitora fino a 16 stream audio simultaneamente con visualizzazione in tempo reale di **waveform**, **analizzatore di spettro a 256 bande L/R**, **loudness LUFS Short-term EBU R128**, **correlazione di fase stereo $\Phi$** e misurazione **Sample Peak**. Include: ascolto audio per singolo canale (`ffplay`), impostazioni di decodifica FFmpeg personalizzabili, standard di misurazione selezionabili (EBU R128, YouTube, Spotify, AES71...), sistema di allerta automatica per silenzio e caduta flusso con isteresi di rientro, e gestione preset tramite file CSV.
+Monitor in tempo reale per un massimo di 16 stream audio HTTP (MP3/AAC), pensato per radio e web radio.
+Mostra forma d'onda, spettro, loudness short-term e correlazione stereo di ogni stream, e invia un'email quando uno stream cade, resta in silenzio o diventa instabile.
 
-![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)
-![Version](https://img.shields.io/badge/Version-1.1-orange.svg)
+![Python](https://img.shields.io/badge/Python-3.12+-blue.svg)
+![Version](https://img.shields.io/badge/Version-1.2-orange.svg)
 ![Platform](https://img.shields.io/badge/Platform-Windows-lightgrey.svg)
 ![Platform](https://img.shields.io/badge/Platform-Linux-lightgrey.svg)
-![EBU R128](https://img.shields.io/badge/Standard-EBU%20R128%20%2F%20ITU--R%20BS.1770--4-blueviolet.svg)
 ![License](https://img.shields.io/badge/License-GPLv3-blue.svg)
 
 ---
 
 ## Funzionalità
 
-- **Monitoraggio Simultaneo Multi-Stream**: Fino a 16 flussi audio stereo analizzati simultaneamente in tempo reale.
-- **Misurazione Loudness EBU R128 / ITU-R BS.1770-4**: Calcolo ad alta precisione di LUFS Short-term (finestra di 3.0s) tramite filtri IIR di pesatura K a due stadi e finestra scorrevole O(1).
-- **Misuratore di Correlazione di Fase Stereo ($\Phi$)**: Calcolo in tempo reale ($\Phi \in [-1.0, +1.0]$) con media mobile esponenziale per verificare la compatibilità mono, l'ampiezza stereo e le inversioni di fase.
-- **Waveform a Doppio Canale e Spettro di Frequenza**:
-  - Visualizzazione waveform con decimazione dei picchi min/max a zero-allocazioni (L sopra, R sotto).
-  - Analizzatore di spettro FFT a 256 bande su scala logaritmica (20 Hz – 20 kHz) con finestra di Hanning pre-scalata e bin pre-calcolati.
-- **Motore Intelligente di Rilevamento Silenzio e Dead-Stream**:
-  - Rilevamento continuo del silenzio sotto `-40.0 dBFS` con timer di antirimbalzo (debounce) a 5.0 secondi (immune alle pause fisiologiche del parlato).
-  - Rilevamento caduta flusso (Dead Stream) in caso di assenza pacchetti ($> 3.0$ secondi).
-  - **Isteresi di Rientro di 3.0 Secondi**: Richiede 3.0 secondi continui di audio sano sopra soglia prima di azzerare gli allarmi e il bordo visivo rosso, evitando il fenomeno del flickering.
-  - HUD visivo disaccoppiato con timer di downtime trascorso (`DOWN mm:ss`, `STALL mm:ss`, `SILENCE mm:ss`) operativo anche con finestra ridotta a icona o con notifiche email disabilitate.
-- **Notifiche Automatiche SMTP e Concurrency Lock**:
-  - Invio asincrono in background tramite thread pool con rate limiting e cooldown per singolo stream.
-  - Lock atomico tra processi concorrenti (`AlertLockManager`) per impedire l'invio di email duplicate tra istanze parallele di LoudStream.
-- **Ascolto Audio Asincrono**: Preascolto in tempo reale del singolo stream tramite sottoprocesso `ffplay` non bloccante, gestito da executor in background senza rallentare la GUI.
-- **Hardening di Sicurezza**:
-  - Crittografia delle credenziali SMTP su Windows tramite DPAPI con fallback su permessi file Unix restrittivi (`0o600`).
-  - Protezione contro attacchi CSV Formula Injection tramite sanitizzazione automatica dei caratteri a rischio (`=`, `+`, `-`, `@`).
-- **Resilienza di Connessione**:
-  - Backoff esponenziale progressivo per la riconnessione (3s $\rightarrow$ 10s $\rightarrow$ 30s) in caso di caduta dello stream.
-  - Clock unificato `time.monotonic()` per eliminare derive legate a cambi di orario di sistema o sincronizzazioni NTP.
-- **Preset Personalizzabili**: Caricamento immediato di max 16 stream con nome emittente ed email di notifica associata tramite file CSV.
+- **Fino a 16 stream stereo insieme**, caricati da preset CSV. Funzionano anche i file salvati da Excel con `;`, e ogni riga inutilizzabile viene segnalata.
+- **Loudness short-term** (3 s, LUFS) con pesatura K ITU-R BS.1770, colorata rispetto a un target a scelta (EBU R128, AES77, Spotify, YouTube e altri).
+- **Correlazione stereo**, forma d'onda e spettro logaritmico a 256 punti (20 Hz - 20 kHz).
+- **Allarmi per caduta, silenzio e instabilità** via email, descritti sotto.
+- **Ascolto** di ogni stream tramite `ffplay`.
+- **Password SMTP protetta**: DPAPI su Windows, portachiavi di sistema su Linux. Se nessuno dei due funziona, LoudStream chiede conferma prima di salvarla in chiaro.
+
+## Allarmi
+
+> **LoudStream deve restare aperto per inviare gli allarmi.** Non può avvisare se si fermano il programma, il PC o l'intera connessione internet. Se cade solo la connessione, le email restano in attesa e partono quando torna.
+
+| Situazione | Cosa ricevi |
+| :--- | :--- |
+| Problema che dura 30 s senza interruzioni | Un'email "down" con il motivo |
+| Stream che va e viene | Un'email "unstable" alla terza caduta |
+| Audio regolare per 30 s dopo uno dei due casi | Un'email "recovered" con la durata |
+| Ancora fermo dopo il tempo di ripetizione (60 min) | Un promemoria |
+| Brevi interruzioni | Nulla; vengono scritte nel log |
+
+È un problema: stream disconnesso, connesso ma senza dati audio per 10 s, oppure sotto la soglia di silenzio (-40 LUFS) per 5 s. Le normali pause del parlato non contano. I 30 secondi partono dall'inizio del problema e si possono cambiare nelle opzioni.
+
+- Le email restano su disco finché il server di posta non le accetta, vengono ritentate fino a 24 ore e sopravvivono a un riavvio.
+- Gli stream che cadono insieme condividono una sola email.
+- Più istanze di LoudStream dello stesso utente non inviano due volte lo stesso allarme.
+- Se le email non partono, la finestra lo segnala in rosso.
+
+Scegli i valori adatti al tuo programma: 30 secondi di musica molto piano vengono segnalati come silenzio, e uno stream che alterna 40 s fermo e 40 s attivo invia un'email ogni volta.
 
 ---
 
-## 🏛 Architettura e Performance
+## Architettura
 
-Per monitorare fino a 16 stream stereo contemporaneamente in tempo reale senza causare freeze dell'interfaccia grafica (GUI) o contese di lock sul Global Interpreter Lock (GIL) di Python, LoudStream adotta un'architettura **disaccoppiata e ispirata alle DAW professionali**:
+```text
+stream_worker -> analyzer -> alerts -> notifier -> SMTP
+                                 \        |
+                                  \     store (SQLite)
+                                   v
+              monitor (li unisce tutti, thread proprio)
+                                   |
+                      LoudStream.py (finestra PyQt6)
+```
 
-* **C-Bindings Nativi (PyAV)**: Il demuxing e la decodifica audio sono affidati a PyAV (binding nativi FFmpeg in C), aggirando il GIL di Python ed eliminando l'overhead delle pipe di `subprocess`. I flussi a 48 kHz stereo s16 bypassano automaticamente il modulo di ricampionamento (`swr_convert`) per risparmiare cicli CPU.
-* **Pipeline DSP a "Zero-Allocazioni"**: Ogni stream esegue un thread di background dedicato ([`StreamWorker`](src/LoudStream.py)) che alimenta ring-buffer NumPy circolari pre-allocati. Con operazioni in-place e finestre scorrevoli $O(1)$ basate su deque, si evita la frammentazione della memoria e i freeze da Garbage Collection.
-* **Disaccoppiamento del Refresh UI**: I thread di background separano il calcolo DSP dalla frequenza di refresh della grafica. Il thread principale della GUI non esegue calcoli pesanti: riceve viste di array protette da lock e aggiorna le curve PyQtGraph con accelerazione hardware.
-* **Temporizzazione Monotonica Unificata**: Tutti i timer di silenzio, i debounce e l'isteresi utilizzano rigorosamente `time.monotonic()`, garantendo precisione assoluta a prescindere da correzioni dell'orologio di sistema.
+Il nucleo di monitoraggio in `src/loudstream_core/` non dipende dalla finestra. Gli allarmi funzionano anche se la finestra è occupata o ridotta a icona, e ogni modulo ha i propri test.
 
----
+## Precisione misurata
 
-## 📊 Benchmark Empirici Metrologici e di Concorrenza
+`tests/test_analyzer.py` confronta lo strumento con un calcolo indipendente basato sui coefficienti pubblicati in ITU-R BS.1770. La tolleranza è ±0,1 LU, come in EBU Tech 3341.
 
-La pipeline DSP e di concorrenza di LoudStream è stata sottoposta a una suite di test automatici ([`tests/test_qa_audit.py`](tests/test_qa_audit.py)) strutturata su tre pilastri:
-
-### Pilastro 1: Precisione Metrologica (ITU-R BS.1770-4 / EBU R128)
-
-Segnali testati a 48 kHz con soglia massima di tolleranza ammessa pari a $\pm 0.100\text{ LUFS}$:
-
-| Segnale di Test | Target Teorico | `AudioAnalyzer` Misurato | Errore Assoluto | Tolleranza Ammessa | Esito |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **1 kHz Sinusoide @ 0 dBFS** (Stereo, Peak = 1.0) | $-0.0350\text{ LUFS}$ | **$-0.0347\text{ LUFS}$** | $0.0003\text{ LUFS}$ | $\le \pm 0.100\text{ LUFS}$ | **PASS** |
-| **1 kHz Sinusoide @ -20 dBFS** (Stereo, Peak = 0.1) | $-20.0350\text{ LUFS}$ | **$-20.0347\text{ LUFS}$** | $0.0003\text{ LUFS}$ | $\le \pm 0.100\text{ LUFS}$ | **PASS** |
-| **Rumore Rosa Stereo Calibrato** (Target -23 LUFS) | $-22.9980\text{ LUFS}$ | **$-23.0064\text{ LUFS}$** | $0.0084\text{ LUFS}$ | $\le \pm 0.100\text{ LUFS}$ | **PASS** |
-| **Segnale Anti-Fase ($L = -R$)** (@ -20 dBFS) | $-20.0350\text{ LUFS}$ | **$-20.0347\text{ LUFS}$** | $0.0003\text{ LUFS}$ | $\le \pm 0.100\text{ LUFS}$ | **PASS** |
-| **Correlazione di Fase $\Phi$ (Mono $L = R$)** | $+1.0000$ | **$+1.0000$** | $0.0000$ | $\le \pm 0.010$ | **PASS** |
-| **Correlazione di Fase $\Phi$ (Anti-Fase $L = -R$)** | $-1.0000$ | **$-1.0000$** | $0.0000$ | $\le \pm 0.010$ | **PASS** |
-| **Correlazione di Fase $\Phi$ (Rumore Scorrelato)** | $0.0000$ | **$-0.0049$** | $0.0049$ | $\le \pm 0.050$ | **PASS** |
-
-### Pilastro 2: Tolleranza Allarmi, Debounce e Isteresi (-40 dBFS)
-
-Verifica dei tempi di intervento e rigetto dei falsi positivi in scenari di rete degradata:
-
-| Condizione Simulata | Specifica di Progetto | Risultato Cronometrico Misurato | Esito |
+| Segnale (stereo, 48 kHz) | Riferimento ITU | LoudStream | Differenza |
 | :--- | :---: | :---: | :---: |
-| **Immunità a Pause Brevi** (Pausa 2.0s a -45 LUFS in audio -18 LUFS) | 0 falsi allarmi | **0 falsi allarmi scattati** | **PASS** |
-| **Rilevamento Silenzio Continuo** (Caduta a -45 LUFS per 6.0s) | Trigger al debounce di 5.0s | **$5.00\text{s}$** (`is_silence == True`) | **PASS** |
-| **Stallo Flusso (Dead Stream)** (Nessun pacchetto per $> 3.0\text{s}$) | Trigger dopo 3.0s di assenza | **$3.10\text{s}$** (`is_stream_dead == True`) | **PASS** |
-| **Isteresi Rientro Audio** (Audio torna sopra -40 dBFS) | Richiede 3.0s continui | **Alert mantenuto @ 2.9s $\rightarrow$ Rientrato @ 3.0s** | **PASS** |
+| Seno 1 kHz, -23 dBFS | -22,99 | -23,04 | 0,04 LU |
+| Seno 1 kHz, -33 dBFS | -32,99 | -33,04 | 0,04 LU |
+| 1 kHz, canali in opposizione di fase, -20 dBFS | -19,99 | -20,04 | 0,04 LU |
+| Seno 100 Hz, -20 dBFS | -21,82 | -21,86 | 0,04 LU |
+| Seno 10 kHz, -20 dBFS | -16,65 | -16,69 | 0,04 LU |
+| Rumore bianco | -19,89 | -19,93 | 0,04 LU |
 
-### Pilastro 3: Stress Concorrenza e Memory Leak (16 Stream Simultanei)
-
-Esecuzione su **16 istanze virtuali contemporanee di `AudioAnalyzer`** per **10.000 chunk ciascuna** (totale **160.000 chunk elaborati**, pari a 100 secondi di audio per stream):
-
-| Metrica di Performance | Soglia di Specifica | Risultato Misurato | Esito |
-| :--- | :---: | :---: | :---: |
-| **Throughput di Carico** (16 stream concorrenti) | $> 1.000\text{ chunk/s}$ | **$5.490\text{ chunk/s}$** ($\approx 3.4\times$ tempo reale) | **PASS** |
-| **Latenza Media per Chunk** | $< 1.000\text{ µs}$ | **$182.17\text{ µs/chunk}$** | **PASS** |
-| **Stabilità Temporale $O(1)$** (Variazione tra batch) | Stabile ($< 35\%$ variazione) | **$172.46\text{ µs} \rightarrow 187.96\text{ µs}$** ($\Delta < 8.3\%$) | **PASS** |
-| **Delta Memoria RAM RSS** (dopo 160.000 chunk) | $< +5.0\text{ MB}$ | **$+0.69\text{ MB}$** (Zero memory leak) | **PASS** |
-| **Deriva Numerica Accumulatori** ($\sum x^2 - \text{history}$) | $< 1.0\times 10^{-9}$ | **$0.00\text{e}+00$** (Nessun drift numerico) | **PASS** |
-
-Per eseguire ed effettuare la suite completa di audit empirico in locale:
+LoudStream non misura loudness integrato, loudness range o picchi, e non è un misuratore EBU Mode certificato.
 
 ```bash
-python tests/test_qa_audit.py
+pip install -r requirements-dev.txt
+pytest
 ```
+
+I test provano anche la finestra reale con una radio locale e un server di posta locale.
 
 ---
 
@@ -103,25 +85,17 @@ python tests/test_qa_audit.py
 
 ```text
 LoudStream/
+├── AGENTS.md, .agents/skills/    # guidance for AI coding agents
 ├── src/
-│   ├── LoudStream.py             # Sorgente unico cross-platform (Linux & Windows)
-│   ├── requirements.txt          # Dipendenze Python
-│   └── customization/
-│       ├── metering_standards/standards.json   # Configurazione standard di misurazione
-│       ├── presets/Default.csv                 # Template CSV predefinito (nome,url,email)
-│       ├── email_template.default.json         # Configurazione predefinita di sola lettura per alert SMTP
-│       └── email_template.json                 # File utente per personalizzazione alert SMTP ed email
-├── Windows/
-│   ├── LoudStream.spec           # Configurazione PyInstaller (compila da ../src/LoudStream.py)
-│   ├── installer.iss             # Script Inno Setup per installer Windows
-│   ├── icons/LoudStream.ico      # Icona dell'applicazione
-│   └── ffmpeg_bin/               # Binari FFmpeg per il packaging con Inno Setup
-│       ├── ffmpeg.exe            # scaricabile da https://ffmpeg.org/download.html
-│       └── ffplay.exe            # scaricabile da https://ffmpeg.org/download.html
+│   ├── LoudStream.py             # PyQt6 window
+│   ├── loudstream_core/          # monitoring core, no GUI
+│   ├── requirements.txt
+│   └── customization/            # shipped defaults: standards.json, Default.csv
 ├── tests/
-│   └── test_qa_audit.py          # Suite di test empirici DSP e benchmark metrologico
-└── README.md
+└── Windows/                      # PyInstaller spec, Inno Setup script, ffmpeg_bin/
 ```
+
+I dati utente (preset, impostazioni, allarmi non inviati, log) sono in `%LOCALAPPDATA%\LoudStream` su Windows e in `~/.config/LoudStream` su Linux. I dati della versione 1.1 vengono copiati lì una sola volta al primo avvio.
 
 ---
 
@@ -140,7 +114,7 @@ Il modo più rapido e immediato per installare LoudStream su Windows.
    - Binari FFmpeg integrati (`ffmpeg.exe` e `ffplay.exe`) e runtime Python con librerie PyQt6, numpy e pyqtgraph per la renderizzazione grafica.
    - Collegamento sul Desktop (opzionale).
    - Collegamento nel Menu Start (opzionale).
-   - Disinstallazione automatica tramite `uninstall.exe` nella cartella `C:\Program Files (x86)\LoudStream`
+   - Disinstallazione automatica tramite `uninstall.exe` nella cartella `C:\Program Files\LoudStream`
 
 > **Nota**: L'installer richiede privilegi di amministratore e sistema operativo Windows 10 o superiore (64-bit).
 
@@ -150,7 +124,7 @@ Il modo più rapido e immediato per installare LoudStream su Windows.
 
 #### Prerequisiti
 
-- Python 3.10 o superiore
+- Python 3.12 o superiore
 - FFmpeg (scaricabile da [ffmpeg.org](https://ffmpeg.org/download.html) oppure con `sudo apt install ffmpeg` su Linux e `winget install ffmpeg` su Windows)
 
 #### Procedura
@@ -203,6 +177,7 @@ Dipendenze principali contenute in [`src/requirements.txt`](src/requirements.txt
 - `scipy` - Elaborazione del segnale digitale e filtri IIR di pesatura K
 - `pyloudnorm` - Misurazione di riferimento EBU R128 / ITU-R BS.1770
 - `av` - Binding C di PyAV per demuxing e decodifica tramite FFmpeg
+- `keyring` - Custodia della password SMTP (Linux)
 
 ---
 
@@ -241,7 +216,7 @@ L'installer autoinstallante verrà generato in `Windows/Output/`.
 | Requisito | Minimo | Raccomandato |
 | :--- | :--- | :--- |
 | **Sistema Operativo** | Windows 10 64-bit / Linux x86_64 | Windows 11 / Distribuzione Linux moderna |
-| **Python** | 3.10+ (solo build da sorgenti) | 3.12+ |
+| **Python** | 3.12+ (solo build da sorgenti) | 3.12+ |
 | **RAM** | 4 GB | 8 GB |
 | **Spazio su Disco** | ~200 MB | 500 MB |
 

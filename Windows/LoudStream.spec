@@ -7,10 +7,14 @@ project_root = os.path.abspath(os.path.join(spec_dir, ".."))
 
 a = Analysis(
     [os.path.join(project_root, 'src', 'LoudStream.py')],
-    pathex=[project_root],
+    pathex=[os.path.join(project_root, 'src')],
     binaries=[],
     datas=[
-        (os.path.join(project_root, 'src', 'customization'), 'customization'),
+        # Listed one by one: the folder may also hold a developer's own presets and SMTP settings
+        (os.path.join(project_root, 'src', 'customization', 'metering_standards', 'standards.json'),
+         os.path.join('customization', 'metering_standards')),
+        (os.path.join(project_root, 'src', 'customization', 'presets', 'Default.csv'),
+         os.path.join('customization', 'presets')),
         (os.path.join(spec_dir, 'icons'), 'icons'),
     ],
     hiddenimports=[
