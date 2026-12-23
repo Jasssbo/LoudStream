@@ -6,7 +6,6 @@ Runs in its own thread. Other threads only read :meth:`StreamWorker.reading` and
 
 import logging
 import math
-import random
 import threading
 import time
 import urllib.parse
@@ -18,6 +17,7 @@ from av.audio.resampler import AudioResampler
 
 from .alerts import Reading
 from .analyzer import FLOOR_LUFS, AudioAnalyzer
+from .retry_policy import USER_AGENT, RetryPolicy
 from .settings import Settings
 
 log = logging.getLogger(__name__)
@@ -29,9 +29,6 @@ _FFT_SIZE = 2048
 _SPECTRUM_INTERVAL_SEC = 0.20
 _CHUNK_SEC = 0.1
 
-# Several quick attempts must fit in the 30 s alert confirmation time. Otherwise the waiting
-# itself would turn a one-second glitch into a reported outage.
-_RECONNECT_SEC = (1, 2, 5, 5, 5, 10, 30)
 _STABLE_CONNECTION_SEC = 10.0
 
 # FFmpeg's socket timeouts see only a silent network. These also end a connection on which data
@@ -49,17 +46,12 @@ _MAX_AHEAD_SEC = 20.0
 _BLIP_SEC = 1.0
 
 _STREAM_OPTIONS = {
+    "user_agent": USER_AGENT,
     "timeout": "15000000",      # µs
     "rw_timeout": "15000000",
     # FFmpeg's own reconnection is left off: it would hide the drops that alerts must count.
     "protocol_whitelist": "http,https,tcp,tls,crypto,data",
 }
-
-
-def reconnect_delay(failures: int, rng: random.Random | None = None) -> float:
-    """Seconds to wait after the n-th consecutive failure (from 0), spread by ±20%."""
-    base = _RECONNECT_SEC[min(failures, len(_RECONNECT_SEC) - 1)]
-    return base * (rng or random).uniform(0.8, 1.2)
 
 
 _fft_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
@@ -101,6 +93,7 @@ class StreamWorker:
         self.url = url
         self.settings = settings      # replaced as a whole when options change
         self._clock, self._open = clock, open_stream
+        self._retry = RetryPolicy(url)
         self._stop = threading.Event()
         self._live_since: float | None = None   # first audio of the current connection
         self._thread: threading.Thread | None = None
@@ -161,16 +154,16 @@ class StreamWorker:
 
     # ── connection ───────────────────────────────────────────────────────────
     def _run(self, delay: float) -> None:
-        failures, logged = 0, ""
+        logged = ""
         self._stop.wait(delay)
         started = self._clock()
         while not self._stop.is_set():
-            self._live_since = None
+            self._live_since = error = None
             try:
                 self._receive()
                 message = "The server ended the stream"
             except Exception as exc:
-                message = str(exc) or type(exc).__name__
+                error, message = exc, str(exc) or type(exc).__name__
             if self._stop.is_set():
                 break
             now = self._clock()
@@ -181,18 +174,12 @@ class StreamWorker:
                 last_audio = self._last_audio
             # Only a connection that lasted earns a fresh start of the retry schedule.
             if self._live_since is not None and self._heard_at - self._live_since >= _STABLE_CONNECTION_SEC:
-                failures = 0
-            wait = reconnect_delay(failures)
-            # An outage is reported only if an attempt fails after the confirmation time: be there
-            # at that moment, or an outage that ended during a long wait would be reported.
-            due = (last_audio if last_audio is not None else started) \
-                + self.settings.alert_confirm_seconds + 0.5 - now
-            if 0 < due < wait:
-                wait = due
+                self._retry.connected()
+            down_for = now - (last_audio if last_audio is not None else started)
+            wait = self._retry.wait_after(error, down_for, self.settings.alert_confirm_seconds)
             if message != logged or self._live_since is not None:  # not once per retry, for days
                 logged = message
                 log.warning("%s: %s; retrying", urllib.parse.urlsplit(self.url).hostname, message)
-            failures += 1
             self._stop.wait(wait)
         with self._lock:
             self._connected = False

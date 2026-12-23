@@ -71,3 +71,4 @@ def test_command_uses_the_probing_settings():
     assert command[command.index("-probesize") + 1] == "90000"
     assert command[command.index("-analyzeduration") + 1] == "700000"
     assert command[-1] == "http://x.test/a"
+    assert "LoudStream/" in command[command.index("-user_agent") + 1]

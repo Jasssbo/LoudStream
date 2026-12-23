@@ -7,16 +7,7 @@ from fakes import wait_for
 
 from loudstream_core.alerts import AlertPolicy, EventKind, StreamAlertState
 from loudstream_core.settings import Settings
-from loudstream_core.stream_worker import DisplayData, StreamWorker, reconnect_delay
-
-
-def test_quick_retries_fit_into_the_confirmation_time():
-    """The old schedule (10 s, then 30 s) turned a short glitch into a reported outage."""
-    rng = random.Random(1)
-    for _ in range(100):
-        waits = [reconnect_delay(n, rng) for n in range(5)]
-        assert sum(waits) < AlertPolicy().confirm_sec
-    assert reconnect_delay(0) < 1.5 and reconnect_delay(99) > 20
+from loudstream_core.stream_worker import DisplayData, StreamWorker
 
 
 def test_receives_measures_and_recovers_from_a_real_stream(station):

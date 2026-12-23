@@ -10,6 +10,7 @@ from fakes import encode, wait_for
 
 from loudstream_core import notifier
 from loudstream_core.alerts import Problem, StreamAlertState
+from loudstream_core.retry_policy import USER_AGENT
 from loudstream_core.settings import Settings
 from loudstream_core.store import AlertStore, NewMail
 from loudstream_core.stream_worker import StreamWorker
@@ -38,7 +39,10 @@ def test_hls_with_a_quiet_moment_at_each_segment_end_is_not_silent(serve):
     length, began = 6, time.monotonic()
     segments = [encode("aac", "mpegts", length - 0.6, 0.6, i * length) for i in range(7)]
 
+    agents = set()
+
     def answer(request):
+        agents.add(request.headers["User-Agent"])
         if request.path.endswith(".m3u8"):
             last = min(len(segments) - 1, 2 + int((time.monotonic() - began) / length))
             lines = ["#EXTM3U", "#EXT-X-VERSION:3", f"#EXT-X-TARGETDURATION:{length}",
@@ -55,6 +59,7 @@ def test_hls_with_a_quiet_moment_at_each_segment_end_is_not_silent(serve):
         request.wfile.write(body)
 
     assert observe(serve(answer) + "/live.m3u8", 20) == set()
+    assert agents == {USER_AGENT}   # playlist and segments
 
 
 def test_encoder_replaced_by_another_codec_reconnects(serve):
@@ -133,3 +138,26 @@ def test_silent_from_the_start_is_still_silence(serve):
                 request.wfile.write(quiet[i:i + len(quiet) // 30])
                 time.sleep(0.095)
     assert Problem.SILENCE in observe(serve(answer), 16)
+
+
+def test_pause_requested_by_the_server_is_kept(serve):
+    """The request to wait used to be ignored: 7 more requests in 45 s."""
+    requests = []
+
+    def answer(request):
+        requests.append((time.monotonic(), request.headers["User-Agent"]))
+        request.send_response(429 if len(requests) < 3 else 404)
+        request.send_header("Retry-After", "6")
+        request.send_header("Content-Length", "0")
+        request.end_headers()
+
+    worker = StreamWorker(serve(answer), Settings())
+    worker.start()
+    try:
+        assert wait_for(lambda: len(requests) >= 3)
+    finally:
+        worker.stop()
+    # The second request reads the header; the third is the next real attempt.
+    assert requests[1][0] - requests[0][0] < 1
+    assert requests[2][0] - requests[1][0] >= 6
+    assert {agent for _, agent in requests} == {USER_AGENT}

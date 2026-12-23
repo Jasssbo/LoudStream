@@ -38,6 +38,8 @@ Mostra forma d'onda, spettro, loudness short-term e correlazione stereo di ogni 
 - Gli stream che cadono insieme condividono una sola email, se hanno gli stessi destinatari.
 - Se non sono raggiungibili né gli stream né il server di posta, è offline il PC di monitoraggio. Le radio non vengono incolpate: i destinatari globali ricevono una sola email quando la connessione torna.
 - Un'interruzione più breve del limite non viene segnalata, anche se è finita tra due tentativi di connessione.
+- I server vengono trattati con riguardo. Uno stream rifiutato (accesso errato, non trovato) viene ritentato spesso all'inizio, poi al massimo ogni 5 minuti; una richiesta `Retry-After` viene rispettata fino a 5 minuti. Uno stream corretto può quindi essere notato dopo 5 minuti.
+- LoudStream si identifica come `LoudStream/<versione>`, così una radio può escluderlo dai dati di ascolto. Ogni stream usa una connessione da ascoltatore e tutto il suo bitrate.
 - Con il disco pieno gli allarmi continuano dalla memoria e la finestra mostra un avviso.
 - Più istanze di LoudStream dello stesso utente non inviano due volte lo stesso allarme.
 - Se le email non partono, la finestra lo segnala in rosso.

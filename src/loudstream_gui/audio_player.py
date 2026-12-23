@@ -8,6 +8,8 @@ import time
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from loudstream_core.retry_policy import USER_AGENT
+
 from .platform_windows import IS_WINDOWS, assign_to_job
 from .runtime import BACKGROUND, find_binary
 
@@ -83,7 +85,7 @@ class AudioPlayer(QObject):
                 pass  # ended in the meantime
 
     def _command(self) -> list[str]:
-        return [find_binary("ffplay") or "ffplay", "-nodisp",
+        return [find_binary("ffplay") or "ffplay", "-nodisp", "-user_agent", USER_AGENT,
                 "-protocol_whitelist", "http,https,tcp,tls,crypto,data",
                 "-fflags", "+nobuffer+flush_packets", "-flags", "low_delay",
                 "-probesize", str(self._probesize), "-analyzeduration", str(self._analyzeduration),

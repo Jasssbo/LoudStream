@@ -28,7 +28,7 @@ description: Rules for deciding when a stream is down, silent, unstable or recov
 - Data without decodable audio must end the connection (`_UNDECODABLE_SEC`, `_READ_TIMEOUT_SEC`); socket timeouts do not notice it.
 - If all streams and the mail server are unreachable, this PC is offline (`connectivity.py`): hold alerts back, never blame the stations.
 - A drop starts when the problem began, not when it was recognised.
-- Reconnect waits (`_RECONNECT_SEC`) must fit several attempts inside `confirm_sec`, or the waiting itself causes alerts.
+- Reconnect waits (`_RECONNECT_SEC` in `retry_policy.py`) must fit several attempts inside `confirm_sec`, or the waiting itself causes alerts.
 - FFmpeg's own `reconnect` options stay off; they hide the drops that count as unstable.
 - After the PC slept, no confirmation time may be earned (`_forgive_gap`).
 - `Monitor` compares states instead of trusting single events, so a failed store or email enabled late still leads to a report.
