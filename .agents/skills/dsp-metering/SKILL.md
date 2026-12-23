@@ -1,0 +1,16 @@
+---
+name: dsp-metering
+description: Loudness, correlation, waveform and spectrum calculations. Use when changing analyzer.py, the DSP part of stream_worker.py, standards.json, or any published accuracy claim.
+---
+
+# Metering
+
+- K-weighting from ITU-R BS.1770; short-term 3 s and momentary 400 ms windows, ungated, as in EBU Tech 3341. There is no integrated loudness, LRA, sample peak or true peak: do not claim them.
+- Tolerance: ±0.1 LU. A 1 kHz stereo sine at -23 dBFS must read -23.0 LUFS.
+- References in tests must be **independent** of the code: ITU's printed coefficients or pyloudnorm, never a value the analyzer produced.
+- Filter state below 1e-15 is set to zero. Without that, digital silence costs about 14x more CPU (subnormal numbers).
+- One NaN sample must not poison the filters.
+- `process()` runs every 100 ms for each of 16 streams. Use NumPy on whole blocks, no Python loop over samples.
+- `standards.json`: each entry needs a published source for its target. A codec specification is not a loudness target.
+
+Run `pytest tests/test_analyzer.py tests/test_stream_worker.py`.
