@@ -26,7 +26,7 @@ def test_receives_measures_and_recovers_from_a_real_stream(station):
     try:
         assert wait_for(lambda: worker.levels.short_term_lufs > -21)
         assert worker.sample_rate == 44100
-        assert worker.levels.correlation > 0.5
+        assert wait_for(lambda: worker.levels.correlation > 0.5)  # smoothed, rises after connecting
         assert worker.copy_display(display) and np.abs(display.waveform).max() > 0.05
 
         station.mode = "silence"

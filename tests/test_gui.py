@@ -17,6 +17,7 @@ from loudstream_core.monitor import Monitor, smtp_config  # noqa: E402
 from loudstream_core.notifier import Notifier  # noqa: E402
 from loudstream_core.settings import Settings, SettingsStore  # noqa: E402
 from loudstream_core.store import AlertStore  # noqa: E402
+from loudstream_gui.theme import RED  # noqa: E402
 
 
 @pytest.fixture
@@ -31,11 +32,12 @@ def make_window(app, tmp_path, monkeypatch):
         monkeypatch.setattr(QMessageBox, kind, lambda parent, title, text, *a: shown.append(text))
 
     def make(settings=None, preset=None):
-        monkeypatch.setattr(LoudStream, "CONFIG", settings or Settings())
+        settings = settings or Settings()
         store = AlertStore(tmp_path / "alerts.db")
-        monitor = Monitor(LoudStream.CONFIG, store, Notifier(store, smtp_config(LoudStream.CONFIG)))
+        monitor = Monitor(settings, store, Notifier(store, smtp_config(settings)))
         monitor.start()
-        w = LoudStream.MainWindow(monitor, SettingsStore(tmp_path / "settings.json"), tmp_path, preset)
+        w = LoudStream.MainWindow(monitor, settings, SettingsStore(tmp_path / "settings.json"),
+                                  tmp_path, preset)
         w.messages = shown
         w.show()
         windows.append(w)
@@ -66,7 +68,7 @@ def test_outage_reaches_the_inbox_and_the_screen(app, make_window, station, serv
     assert until(app, lambda: "SILENCE" in card._lufs_label.text())
     assert box.messages == []
     assert until(app, lambda: len(box.messages) == 1)
-    assert card._state is State.DOWN and LoudStream.RED in card.styleSheet()
+    assert card._state is State.DOWN and RED in card.styleSheet()
 
     station.mode = "tone"
     assert until(app, lambda: len(box.messages) == 2)
@@ -96,29 +98,49 @@ def test_preset_problems_are_shown_at_startup(app, make_window, tmp_path):
 
 def test_options_round_trip(app, make_window, tmp_path):
     w = make_window()
-    dialog = LoudStream.OptionsDialog(w._settings_store, w)
+    dialog = LoudStream.OptionsDialog(w._settings, w._settings_store, w._standards, w)
     dialog.config_changed.connect(w._on_config_changed)
-    dialog._smtp_enabled_chk.setChecked(True)
-    dialog._smtp_host_edit.setText("mail.radio.it")
-    dialog._smtp_user_edit.setText("apikey")
+    dialog.email._smtp_enabled_chk.setChecked(True)
+    dialog.email._smtp_host_edit.setText("mail.radio.it")
+    dialog.email._smtp_user_edit.setText("apikey")
     dialog._apply()
     assert "From" in w.messages[-1] and not (tmp_path / "settings.json").exists()
-    dialog._smtp_from_edit.setText("m@radio.it")
-    dialog._smtp_pass_edit.setText("secret")
-    dialog._smtp_security_combo.setCurrentIndex(1)
-    dialog._confirm_spin.setValue(45)
+    dialog.email._smtp_from_edit.setText("m@radio.it")
+    dialog.email._smtp_pass_edit.setText("secret")
+    dialog.email._smtp_security_combo.setCurrentIndex(1)
+    dialog.alerts._confirm_spin.setValue(45)
     dialog._apply()
     saved = SettingsStore(tmp_path / "settings.json").load()
     assert (saved.smtp_port, saved.smtp_security, saved.smtp_pass) == (587, "starttls", "secret")
-    assert w._monitor._settings.alert_confirm_seconds == LoudStream.CONFIG.alert_confirm_seconds == 45
+    assert w._monitor._settings is w._settings and w._settings.alert_confirm_seconds == 45
+
+
+def test_applied_options_reach_open_cards(app, make_window):
+    """Without a global, a part that is not told would silently keep the old settings."""
+    w = make_window()
+    w._url_input.setPlainText("http://127.0.0.1:1/a http://127.0.0.1:1/b")
+    w._add_streams()
+    dialog = LoudStream.OptionsDialog(w._settings, w._settings_store, w._standards, w)
+    dialog.config_changed.connect(w._on_config_changed)
+    dialog.display._refresh_slider.setValue(150)
+    dialog.display._probe_slider.setValue(90)
+    dialog.display._metering_combo.setCurrentText("EBU R128 s2 (Streaming)")
+    dialog._apply()
+    assert w._settings.probesize == 90_000 and w._timer.interval() == 150
+    assert "s2" in w._metering_std_label.text()
+    for card in w._cards:
+        assert card._settings is w._settings and card._standard.lufs_target == -18
+    # A second dialog starts from the new values
+    again = LoudStream.OptionsDialog(w._settings, w._settings_store, w._standards, w)
+    assert again._edited_settings() == w._settings
 
 
 def test_test_email_button(app, make_window, server):
     box, cfg = server
     w = make_window(Settings(smtp_host=cfg.host, smtp_port=cfg.port, smtp_security="none",
                              smtp_from="m@radio.it", global_alert_email="a@x.it, b@x.it"))
-    dialog = LoudStream.OptionsDialog(w._settings_store, w)
-    dialog._test_smtp_connection()
+    dialog = LoudStream.OptionsDialog(w._settings, w._settings_store, w._standards, w)
+    dialog.email._test_smtp_connection()
     assert until(app, lambda: w.messages, 10)
     assert "successfully" in w.messages[0] and box.messages[0][0] == ["a@x.it", "b@x.it"]
 

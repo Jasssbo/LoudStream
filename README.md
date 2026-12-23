@@ -87,7 +87,8 @@ The tests also run the real window against a local radio station and a local mai
 LoudStream/
 ├── AGENTS.md, .agents/skills/    # guidance for AI coding agents
 ├── src/
-│   ├── LoudStream.py             # PyQt6 window
+│   ├── LoudStream.py             # start here: main window
+│   ├── loudstream_gui/           # PyQt6 widgets
 │   ├── loudstream_core/          # monitoring core, no GUI
 │   ├── requirements.txt
 │   └── customization/            # shipped defaults: standards.json, Default.csv

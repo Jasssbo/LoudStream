@@ -12,7 +12,7 @@ stream_worker -> analyzer -> alerts -> notifier -> SMTP
                                    v
                  monitor (joins all of them, own thread)
                                    |
-                       src/LoudStream.py (PyQt6 GUI)
+                       PyQt6 GUI (LoudStream.py, loudstream_gui/)
 ```
 
 Everything except the GUI is in `src/loudstream_core/`. Each module has one job and a test file of the same name.
@@ -25,12 +25,26 @@ Everything except the GUI is in `src/loudstream_core/`. Each module has one job 
 | `notifier` | build and deliver email, retries |
 | `store` | incidents and outbox, shared between instances |
 | `settings`, `secrets`, `presets` | user files |
+| `standards` | metering standards: good, borderline or bad values |
 | `monitor` | the only module that knows the others |
+
+The GUI is being moved from `src/LoudStream.py` into `src/loudstream_gui/`. New GUI code goes there.
+
+| Module | Job |
+|---|---|
+| `options/` | the options dialog; each page only fills in and returns its own settings |
+| `stream_card` | show the snapshot of one stream |
+| `audio_player` | preview through ffplay |
+| `theme` | colours |
+| `platform_windows` | child process cleanup, screen unlock |
+| `runtime` | bundled files, background pool |
+| `src/LoudStream.py` | main window, startup (still to be moved) |
 
 ## Rules
 
 1. `loudstream_core` never imports Qt. A terminal-only front end is planned. A test enforces this.
 2. The GUI shows `StreamSnapshot` and sends commands. It takes no alert decision.
+   Settings are never global: `MainWindow._on_config_changed` replaces them and tells every part that uses them.
 3. An email leaves the outbox only after the server accepted it.
 4. Time, network and storage are passed in. Alert tests use a fake clock, never `sleep`.
 5. Intervals use `time.monotonic()`; wall-clock time is for text and for the store.
