@@ -1,0 +1,4 @@
+-r src/requirements.txt
+pytest==9.2.0
+ruff==0.17.8
+aiosmtpd==1.4.6

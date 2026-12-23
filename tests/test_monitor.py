@@ -1,0 +1,181 @@
+import dataclasses
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from loudstream_core.alerts import Problem, Reading, State
+from loudstream_core.monitor import Monitor, fill_template, format_duration, smtp_config
+from loudstream_core.notifier import Delivery, Notifier
+from loudstream_core.settings import Settings
+from loudstream_core.store import AlertStore
+from loudstream_core.stream_worker import Levels
+
+SETTINGS = Settings(smtp_enabled=True, smtp_host="h", smtp_from="m@radio.it",
+                    global_alert_email="ops@radio.it")
+
+
+class FakeWorker:
+    levels = Levels()
+
+    def __init__(self, url, settings):
+        self.url, self.settings, self.error = url, settings, ""
+        self.connected, self.last_audio, self.lufs = False, None, -18.0
+
+    def start(self, delay=0.0): pass
+    def stop(self): pass
+    def reading(self): return Reading(self.connected, self.last_audio, self.lufs)
+
+
+class Rig:
+    def __init__(self, path, clock, settings=SETTINGS):
+        self.clock, self.sent, self.failing = clock, [], False
+        self.store = AlertStore(path, clock)
+        self.notifier = Notifier(self.store, smtp_config(settings), self._send)
+        self.workers = {}
+        self.monitor = Monitor(settings, self.store, self.notifier, clock, clock, self._worker)
+
+    def _worker(self, url, settings):
+        self.workers[url] = FakeWorker(url, settings)
+        return self.workers[url]
+
+    def _send(self, cfg, recipients, subject, body):
+        if self.failing:
+            raise OSError("network unreachable")
+        self.sent.append((recipients, subject, body))
+        return Delivery()
+
+    def run(self, seconds, up=True):
+        for _ in range(int(seconds * 2)):
+            self.clock.now += 0.5
+            for w in self.workers.values():
+                w.connected = up
+                if up:
+                    w.last_audio = self.clock.now
+            self.monitor.tick()
+            while self.notifier.process_once():
+                pass
+        return self
+
+    @property
+    def subjects(self): return [s for _, s, _ in self.sent]
+
+
+@pytest.fixture
+def rig(tmp_path, clock):
+    return Rig(tmp_path / "a.db", clock)
+
+
+def test_outage_and_recovery_mails(rig):
+    sid = rig.monitor.add("http://a/1", "Radio A", "tech@a.it")
+    rig.run(60)
+    rig.workers["http://a/1"].error = "404 Not Found"
+    rig.run(35, up=False)
+    assert rig.monitor.snapshot(sid).state is State.DOWN
+    assert rig.monitor.snapshot(sid).problem is Problem.DISCONNECTED
+    rig.run(40)
+    assert rig.subjects == ["[LoudStream ALERT] Stream DOWN / SILENT: Radio A",
+                            "[LoudStream RECOVERY] Stream RECOVERED: Radio A"]
+    recipients, _, body = rig.sent[0]
+    assert recipients == ["tech@a.it", "ops@radio.it"]
+    assert "404 Not Found" in body and "Down Duration: 30s" in body
+
+
+def test_mail_server_down_during_whole_outage_loses_nothing(rig):
+    rig.monitor.add("http://a/1", "A")
+    rig.run(60)
+    rig.failing = True
+    rig.run(120, up=False)
+    assert rig.monitor.health.error == "network unreachable"
+    rig.failing = False
+    rig.run(310, up=False)
+    assert len(rig.sent) == 1
+
+
+def test_flapping_stream_sends_two_mails_in_total(rig):
+    """Used to send 16 mails in 10 minutes."""
+    rig.monitor.add("http://a/1", "A")
+    rig.run(60)
+    for _ in range(40):
+        rig.run(8, up=False).run(7)
+    rig.run(60)
+    assert ["UNSTABLE" in s for s in rig.subjects] == [True, False]
+    assert "RECOVERED" in rig.subjects[1]
+
+
+def test_restart_during_outage(rig, tmp_path, clock):
+    rig.monitor.add("http://a/1", "A")
+    rig.run(60).run(60, up=False)
+    after = Rig(tmp_path / "a.db", clock)
+    after.monitor.add("http://a/1", "A")
+    after.run(120, up=False)
+    assert after.sent == []
+    after.run(60)
+    assert len(after.sent) == 1 and "RECOVERED" in after.subjects[0]
+
+
+def test_two_instances_send_each_mail_once(rig, tmp_path, clock):
+    other = Rig(tmp_path / "a.db", clock)
+    for r in (rig, other):
+        r.monitor.add("http://a/1", "A")
+    for up, seconds in ((True, 60), (False, 60), (True, 60)):
+        for _ in range(seconds):
+            rig.run(1, up)
+            clock.now -= 1
+            other.run(1, up)
+    assert len(rig.sent) + len(other.sent) == 2
+
+
+def test_mail_enabled_during_an_outage_reports_it(tmp_path, clock):
+    rig = Rig(tmp_path / "b.db", clock, dataclasses.replace(SETTINGS, smtp_enabled=False))
+    rig.monitor.add("http://a/1", "A")
+    rig.run(60).run(60, up=False)
+    assert rig.sent == []
+    rig.monitor.configure(SETTINGS)
+    rig.run(5, up=False)
+    assert len(rig.sent) == 1
+
+
+def test_reminders(rig):
+    rig.monitor.configure(dataclasses.replace(SETTINGS, alert_cooldown_mins=5))
+    rig.monitor.add("http://a/1", "A")
+    rig.run(60).run(30 + 5 * 60 * 3 + 5, up=False)
+    assert len(rig.sent) == 4
+
+
+def test_missing_recipient_is_visible(tmp_path, clock):
+    rig = Rig(tmp_path / "c.db", clock, dataclasses.replace(SETTINGS, global_alert_email=""))
+    rig.monitor.add("http://a/1", "A")
+    assert "recipient" in rig.monitor.health.error
+
+
+def test_failure_in_one_stream_does_not_stop_the_others(rig):
+    rig.monitor.add("http://a/1", "A")
+    rig.monitor.add("http://a/2", "B")
+    rig.workers["http://a/1"].reading = lambda: 1 / 0
+    rig.run(60, up=False)
+    assert len(rig.sent) == 1 and rig.subjects[0].endswith("B")
+    assert "division" in rig.monitor.health.error
+
+
+def test_removed_stream_sends_nothing(rig):
+    sid = rig.monitor.add("http://a/1", "A")
+    rig.run(20, up=False)
+    rig.monitor.remove(sid)
+    rig.run(60, up=False)
+    assert rig.sent == [] and rig.monitor.snapshot(sid) is None
+
+
+def test_templates_and_durations():
+    assert fill_template("{stream_name} {x} {", stream_name="A") == "A {x} {"
+    assert [format_duration(s) for s in (5, 65, 3661)] == ["5s", "1m 05s", "1h 01m 01s"]
+
+
+def test_core_never_imports_qt():
+    """A terminal-only front end must be able to use the core."""
+    code = ("import sys, pkgutil, importlib; sys.modules['PyQt6'] = sys.modules['pyqtgraph'] = None\n"
+            "import loudstream_core as c\n"
+            "for m in pkgutil.iter_modules(c.__path__): importlib.import_module('loudstream_core.' + m.name)")
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60,
+                   cwd=Path(__file__).parents[1] / "src")

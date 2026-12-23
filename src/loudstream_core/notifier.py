@@ -1,0 +1,235 @@
+"""Email delivery. A message leaves the outbox only after the mail server accepted it."""
+
+import logging
+import re
+import smtplib
+import ssl
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
+
+from .store import AlertStore, Mail
+
+log = logging.getLogger(__name__)
+
+_ADDRESS = re.compile(r"^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$")
+_RETRY_SEC = (15, 30, 60, 120, 300)
+_AUTH_RETRY_SEC = 900       # repeating a wrong password quickly can lock the account
+_EXPIRE_SEC = 86400
+SMTP_TIMEOUT_SEC = 15
+
+
+class MailConfigError(Exception):
+    """The settings cannot work, whatever the network does."""
+
+
+@dataclass(frozen=True)
+class SmtpConfig:
+    enabled: bool = False
+    host: str = ""
+    port: int = 465
+    security: str = "ssl"       # ssl | starttls | none
+    user: str = ""
+    sender: str = ""
+    password: str = field(default="", repr=False)
+
+    @property
+    def from_address(self) -> str:
+        """Some providers use a login that is not an address (e.g. ``apikey``)."""
+        address = one_line(self.sender) or one_line(self.user)
+        if not _ADDRESS.match(address):
+            raise MailConfigError("Set a valid 'From' address: the username is not an email address")
+        return address
+
+    def check(self) -> None:
+        if not self.host:
+            raise MailConfigError("The SMTP host is missing")
+        self.from_address  # noqa: B018 - raises if invalid
+
+
+@dataclass(frozen=True)
+class Delivery:
+    """Recipients the server did not take, with its answer. Everyone else was accepted."""
+
+    refused: dict[str, tuple[int, str]] = field(default_factory=dict)
+
+    @property
+    def retry(self) -> list[str]:
+        return [a for a, (code, _) in self.refused.items() if 400 <= code < 500]
+
+    def describe(self) -> str:
+        return "; ".join(f"{a}: {code} {text}" for a, (code, text) in self.refused.items())
+
+
+@dataclass(frozen=True)
+class MailHealth:
+    error: str = ""             # empty while delivery works
+    pending: int = 0
+
+
+def one_line(text: str) -> str:
+    """Header values must not contain line breaks (header injection)."""
+    return re.sub(r"\s*[\r\n]+\s*", " ", text or "").strip()
+
+
+def split_recipients(text: str) -> tuple[list[str], list[str]]:
+    """Split "a@x.it; b@y.it" into (valid, invalid) addresses without duplicates."""
+    parts = dict.fromkeys(p.strip() for p in re.split(r"[,;\s]+", text or "") if p.strip())
+    return [p for p in parts if _ADDRESS.match(p)], [p for p in parts if not _ADDRESS.match(p)]
+
+
+def build_message(sender: str, recipients: list[str], subject: str, body: str) -> EmailMessage:
+    msg = EmailMessage()
+    msg["From"] = sender
+    msg["To"] = ", ".join(recipients)
+    msg["Subject"] = one_line(subject)
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid(domain=sender.rpartition("@")[2])
+    msg["Auto-Submitted"] = "auto-generated"  # stops out-of-office replies
+    msg.set_content(body)
+    return msg
+
+
+def deliver(cfg: SmtpConfig, recipients: list[str], subject: str, body: str) -> Delivery:
+    """Send once. Raises OSError/SMTPException if nobody received it."""
+    cfg.check()
+    sender = cfg.from_address
+    msg = build_message(sender, recipients, subject, body)
+    context = ssl.create_default_context()
+    if cfg.security == "ssl":
+        server = smtplib.SMTP_SSL(cfg.host, cfg.port, timeout=SMTP_TIMEOUT_SEC, context=context)
+    else:
+        server = smtplib.SMTP(cfg.host, cfg.port, timeout=SMTP_TIMEOUT_SEC)
+    try:
+        if cfg.security == "starttls":
+            server.starttls(context=context)
+        if cfg.user and cfg.password:
+            server.login(cfg.user, cfg.password)
+        try:
+            refused = server.sendmail(sender, recipients, msg.as_bytes())
+        except smtplib.SMTPRecipientsRefused as exc:
+            refused = exc.recipients
+        # Accepted from here on: an error while saying goodbye must not cause a second email.
+        try:
+            server.quit()
+        except (OSError, smtplib.SMTPException):
+            pass
+    finally:
+        server.close()
+    return Delivery({a: (code, text.decode("utf-8", "replace") if isinstance(text, bytes) else str(text))
+                     for a, (code, text) in refused.items()})
+
+
+def describe_error(exc: Exception) -> str:
+    if isinstance(exc, smtplib.SMTPAuthenticationError):
+        return "The mail server rejected the username or password"
+    if isinstance(exc, ssl.SSLError):
+        return f"Secure connection failed; check port and security setting ({exc})"
+    return str(exc) or type(exc).__name__
+
+
+def combine(mails: list[Mail]) -> tuple[str, str]:
+    """One subject and body for everything waiting for the same people, oldest first."""
+    if len(mails) == 1:
+        return mails[0].subject, mails[0].body
+    names = list(dict.fromkeys(m.stream_name for m in mails))
+    last = {m.stream_key: m.kind for m in mails}
+    if len(last) == 1:
+        state = "recovered" if mails[-1].kind == "recovered" else f"still {mails[-1].kind}"
+        subject = f"[LoudStream] {names[0]}: {len(mails)} notifications, now {state}"
+    else:
+        shown = ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
+        bad = sum(kind != "recovered" for kind in last.values())
+        subject = f"[LoudStream] {len(last)} streams, {bad} with problems: {shown}"
+    parts = [f"{m.subject}\n\n{m.body}" for m in mails]  # each body states its own time
+    return subject, ("\n" + "-" * 60 + "\n\n").join(parts)
+
+
+class Notifier:
+    """Sends the outbox from its own thread, so a slow server never delays monitoring."""
+
+    def __init__(self, store: AlertStore, config: SmtpConfig, send: Callable[..., Delivery] = deliver,
+                 poll_sec: float = 1.0, settle_sec: float = 2.0):
+        self._store, self._send = store, send
+        self._config = config
+        self._poll_sec, self._settle_sec = poll_sec, settle_sec
+        self._error = ""
+        self._pending = 0
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    @property
+    def config(self) -> SmtpConfig:
+        return self._config
+
+    @property
+    def health(self) -> MailHealth:
+        return MailHealth(self._error, self._pending)
+
+    def configure(self, config: SmtpConfig) -> None:
+        """Use new settings, and try waiting mail again straight away."""
+        self._config = config
+        self._error = ""
+        self._store.retry_now()
+        self._wake.set()
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="mail-sender", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 3.0) -> None:
+        """Unsent mail stays on disk and is sent at the next start."""
+        self._stop.set()
+        self._wake.set()
+        if self._thread:
+            self._thread.join(timeout)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                busy = self.process_once()
+            except Exception as exc:
+                log.exception("Mail sender failed")
+                self._error = f"Alert storage problem: {exc}"
+                busy = False
+            if not busy:
+                self._wake.wait(self._poll_sec)
+                self._wake.clear()
+
+    def process_once(self) -> bool:
+        """Try one email. Returns True if one was due."""
+        if expired := self._store.drop_older_than(_EXPIRE_SEC):
+            log.error("%d alert email(s) could not be delivered for 24 hours and were discarded", expired)
+        self._pending = self._store.pending()
+        cfg = self._config
+        if not cfg.enabled:
+            return False
+        mails = self._store.claim_due(self._settle_sec)
+        if not mails:
+            return False
+        recipients = mails[0].recipients.split(", ")
+        subject, body = combine(mails)
+        delay = _RETRY_SEC[min(mails[0].attempts, len(_RETRY_SEC) - 1)]
+        try:
+            result = self._send(cfg, recipients, subject, body)
+        except Exception as exc:
+            if isinstance(exc, (smtplib.SMTPAuthenticationError, MailConfigError)):
+                delay = _AUTH_RETRY_SEC
+            self._error = describe_error(exc)
+            log.error("Email not sent, next try in %ds: %s", delay, self._error)
+            self._store.postpone(mails, delay)
+        else:
+            if result.retry:
+                self._store.postpone(mails, delay, ", ".join(result.retry))
+            else:
+                self._store.delivered(mails)
+            self._error = f"Refused by the mail server: {result.describe()}" if result.refused else ""
+            if result.refused:
+                log.error(self._error)
+            if len(result.refused) < len(recipients):
+                log.info("Email accepted by server: %s", subject)
+        self._pending = self._store.pending()
+        return True

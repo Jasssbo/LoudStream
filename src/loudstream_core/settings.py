@@ -1,0 +1,223 @@
+"""User settings: defaults, validation, storage and migration from version 1.1."""
+
+import json
+import logging
+import math
+import os
+import shutil
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+
+from . import secrets
+from .alerts import AlertPolicy
+
+log = logging.getLogger(__name__)
+
+SECURITY_MODES = ("ssl", "starttls", "none")
+_RANGES = {
+    "probesize": (8000, 200000), "analyzeduration": (200000, 3000000), "refresh_ms": (20, 200),
+    "waveform_smooth": (1, 16), "silence_threshold_lufs": (-69.0, -20.0),
+    "alert_confirm_seconds": (10, 3600), "alert_cooldown_mins": (5, 1440), "smtp_port": (1, 65535),
+}
+_OLD_KEYS = {"subject": "email_subject", "body": "email_body"}
+_V11_RECOVERY_BODY = ("Stream Recovery Notification\n\nStream Name: {stream_name}\nStream URL: {stream_url}\n"
+                      "Status: Live & Audio Restored\nTime: {time}\n")
+
+
+@dataclass
+class Settings:
+    probesize: int = 150000          # bytes read to recognise the codec
+    analyzeduration: int = 1000000   # µs of audio read to recognise the codec
+    refresh_ms: int = 100
+    waveform_smooth: int = 4
+    metering_standard: str = "EBU R128"
+
+    email_subject: str = "[LoudStream] Issue with stream: {stream_name}"
+    email_body: str = "Stream URL: {stream_url}\nStream Name: {stream_name}\n\nIssue description:\n"
+
+    silence_alerts_enabled: bool = True
+    silence_threshold_lufs: float = -40.0
+    alert_confirm_seconds: int = 30
+    alert_cooldown_mins: int = 60
+    global_alert_email: str = ""
+
+    smtp_enabled: bool = False
+    smtp_host: str = ""
+    smtp_port: int = 465
+    smtp_security: str = "ssl"
+    smtp_user: str = ""
+    smtp_from: str = ""
+    smtp_pass: str = field(default="", repr=False)
+
+    alert_subject: str = "[LoudStream ALERT] Stream DOWN / SILENT: {stream_name}"
+    alert_body: str = ("Stream Alert Notification\n\nStream Name: {stream_name}\nStream URL: {stream_url}\n"
+                       "Reason: {reason}\nDown Duration: {down_duration}\nTime: {time}\n")
+    unstable_subject: str = "[LoudStream WARNING] Stream UNSTABLE: {stream_name}"
+    unstable_body: str = ("Stream Stability Warning\n\nStream Name: {stream_name}\nStream URL: {stream_url}\n"
+                          "The stream keeps going up and down.\nLatest problem: {reason}\n"
+                          "Unstable for: {down_duration}\nTime: {time}\n\n"
+                          "The next email follows when it is stable, or down for good.\n")
+    recovery_subject: str = "[LoudStream RECOVERY] Stream RECOVERED: {stream_name}"
+    recovery_body: str = ("Stream Recovery Notification\n\nStream Name: {stream_name}\n"
+                          "Stream URL: {stream_url}\nStatus: Live & Audio Restored\n"
+                          "Problem lasted: {down_duration}\nTime: {time}\n")
+
+    @property
+    def fps(self) -> float:
+        return 1000 / self.refresh_ms
+
+    @property
+    def password(self) -> str:
+        """The environment variable wins, and is never written to disk."""
+        return os.environ.get("LOUDSTREAM_SMTP_PASS", self.smtp_pass)
+
+    def alert_policy(self) -> AlertPolicy:
+        return AlertPolicy(confirm_sec=float(self.alert_confirm_seconds),
+                           reminder_sec=self.alert_cooldown_mins * 60.0,
+                           silence_threshold_lufs=float(self.silence_threshold_lufs))
+
+
+def _coerce(name: str, value, default):
+    """Return a valid value of the type of ``default`` or raise ValueError."""
+    if isinstance(default, bool):
+        if not isinstance(value, bool):
+            raise ValueError("must be true or false")
+        return value
+    if isinstance(default, str):
+        if not isinstance(value, str):
+            raise ValueError("must be text")
+        if name == "smtp_security" and value not in SECURITY_MODES:
+            raise ValueError(f"must be one of {', '.join(SECURITY_MODES)}")
+        return value
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError("must be a number")
+    low, high = _RANGES[name]
+    if not low <= value <= high:
+        raise ValueError(f"must be between {low} and {high}")
+    return type(default)(value)
+
+
+def _from_v11(data: dict) -> dict:
+    data = {_OLD_KEYS.get(k, k): v for k, v in data.items()}
+    if "smtp_tls" in data and "smtp_security" not in data:
+        tls = data.pop("smtp_tls")
+        data["smtp_security"] = "ssl" if data.get("smtp_port") == 465 else "starttls" if tls else "none"
+    if data.get("recovery_body") == _V11_RECOVERY_BODY:
+        del data["recovery_body"]
+    data.pop("silence_alert_mins", None)  # replaced by alert_confirm_seconds, deliberately not converted
+    return data
+
+
+class SettingsStore:
+    """Reads and writes ``settings.json``. ``warnings`` collects what the user must be told."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.warnings: list[str] = []
+        self._stored_pass = ""      # exactly as in the file
+        self._revealed_pass = ""    # what it decrypted to
+
+    def load(self) -> Settings:
+        settings = Settings()
+        if not self.path.exists():
+            return settings
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("not a settings file")
+        except OSError as exc:
+            self._warn(f"Settings could not be read ({exc}). Defaults are in use: alert emails are OFF.")
+            return settings
+        except ValueError as exc:
+            backup = self.path.with_name(f"{self.path.name}.{int(time.time())}.bak")
+            os.replace(self.path, backup)
+            self._warn(f"The settings file was damaged ({exc}) and has been kept as {backup.name}. "
+                       "Defaults are in use: alert emails are OFF until you configure them again.")
+            return settings
+        self._apply(settings, _from_v11(data))
+        return settings
+
+    def _apply(self, settings: Settings, data: dict) -> None:
+        for f in fields(Settings):
+            if f.name not in data or f.name == "smtp_pass":
+                continue
+            default = getattr(settings, f.name)
+            try:
+                setattr(settings, f.name, _coerce(f.name, data[f.name], default))
+            except ValueError as exc:
+                self._warn(f"Setting '{f.name}' {exc}; using {default!r}.")
+        stored = data.get("smtp_pass", "")
+        self._stored_pass = stored if isinstance(stored, str) else ""
+        try:
+            settings.smtp_pass = self._revealed_pass = secrets.reveal(self._stored_pass)
+        except secrets.SecretUnavailable as exc:
+            self._warn(f"{exc}. Enter the password again in Options, or alert emails will fail.")
+
+    def _warn(self, text: str) -> None:
+        log.warning(text)
+        self.warnings.append(text)
+
+    def needs_plaintext(self, settings: Settings) -> bool:
+        """True if saving would write the password unencrypted, so the user can be asked first."""
+        return secrets.is_plaintext(self._protected(settings))
+
+    def _protected(self, settings: Settings) -> str:
+        unchanged = settings.smtp_pass == self._revealed_pass
+        if unchanged and not secrets.is_plaintext(self._stored_pass):
+            return self._stored_pass  # also keeps a password that is only unreadable right now
+        protected = secrets.protect(settings.smtp_pass)
+        return settings.smtp_pass if protected is None else protected
+
+    def save(self, settings: Settings) -> None:
+        """Write atomically: after a crash the file is either the old or the new version."""
+        data = {f.name: getattr(settings, f.name) for f in fields(Settings)}
+        data["smtp_pass"] = self._protected(settings)
+        write_atomic(self.path, json.dumps(data, indent=2, ensure_ascii=False))
+        self._stored_pass, self._revealed_pass = data["smtp_pass"], settings.smtp_pass
+
+
+def write_atomic(path: Path, text: str, newline: str | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")  # created with mode 0600
+    try:
+        with open(fd, "w", encoding="utf-8", newline=newline) as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def user_data_dir() -> Path:
+    if override := os.environ.get("LOUDSTREAM_HOME"):
+        return Path(override)
+    if sys.platform == "win32":
+        return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "LoudStream"
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "LoudStream"
+
+
+def migrate_v11(data_dir: Path, old_dirs: list[Path]) -> None:
+    """Copy presets and settings of version 1.1 once. The old files are never modified."""
+    marker = data_dir / ".migrated"
+    if marker.exists():
+        return
+    presets = data_dir / "presets"
+    presets.mkdir(parents=True, exist_ok=True)
+    for old in old_dirs:
+        for source in sorted((old / "presets").glob("*.csv")):
+            if not (presets / source.name).exists():
+                shutil.copyfile(source, presets / source.name)
+        source = old / "email_template.json"
+        if source.is_file() and not (data_dir / "settings.json").exists():
+            try:
+                write_atomic(data_dir / "settings.json", source.read_text(encoding="utf-8"))
+                log.info("Settings copied from %s", source)
+            except (OSError, ValueError) as exc:
+                log.error("Could not copy old settings from %s: %s", source, exc)
+                return  # no marker: try again next time
+    marker.touch()
