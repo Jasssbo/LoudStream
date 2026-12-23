@@ -16,6 +16,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -33,6 +34,7 @@ CREATE TABLE IF NOT EXISTS outbox (
 # Reminders of two instances never fire at the same instant; within this margin they are the same one.
 REMINDER_SLACK_SEC = 60.0
 _STALE_INCIDENT_SEC = 7 * 86400.0
+_DISK_RETRY_SEC = 60.0
 
 
 @dataclass(frozen=True)
@@ -61,12 +63,30 @@ def stream_key(url: str) -> str:
     return hashlib.sha256(url.encode("utf-8")).hexdigest()[:32]
 
 
+def _survives_disk_failure(method):
+    """Run the operation again in memory if the disk is full, read-only or broken."""
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except sqlite3.DatabaseError as exc:
+            if not self._leave_disk(exc):
+                raise
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 class AlertStore:
+    """Alerts must also work with a full disk: then everything is kept in memory meanwhile."""
+
     def __init__(self, path: Path, wall_clock=time.time):
         self.path = Path(path)
         self._now = wall_clock
         self._instance = f"{os.getpid()}-{uuid.uuid4().hex}"
         self._lock = threading.Lock()
+        self._memory: sqlite3.Connection | None = None
+        self._disk_retry_at = 0.0
+        self.problem = ""       # shown to the user while the disk cannot be used
         self.path.parent.mkdir(parents=True, exist_ok=True)
         try:
             self._create()
@@ -88,7 +108,8 @@ class AlertStore:
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
-            db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+            self._return_to_disk()
+            db = self._memory or sqlite3.connect(self.path, timeout=10, isolation_level=None)
             try:
                 db.execute("BEGIN IMMEDIATE")
                 yield db
@@ -98,9 +119,50 @@ class AlertStore:
                     db.execute("ROLLBACK")
                 raise
             finally:
-                db.close()
+                if db is not self._memory:
+                    db.close()
+
+    def _leave_disk(self, exc: sqlite3.DatabaseError) -> bool:
+        """Continue in memory with what can still be read. False if another process is just busy."""
+        with self._lock:
+            code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+            if self._memory is not None or code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                return False
+            log.error("Alert storage not usable (%s); alerts are kept in memory", exc)
+            memory = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+            try:
+                disk = sqlite3.connect(self.path, timeout=1)
+                try:
+                    disk.backup(memory)
+                finally:
+                    disk.close()
+            except sqlite3.Error:
+                log.warning("Earlier alerts could not be read")
+            for statement in _SCHEMA.split(";"):
+                memory.execute(statement)
+            self._memory = memory
+            self._disk_retry_at = time.monotonic() + _DISK_RETRY_SEC
+            self.problem = f"Alert storage not usable ({exc}); unsent emails are lost if LoudStream closes"
+            return True
+
+    def _return_to_disk(self) -> None:
+        if self._memory is None or time.monotonic() < self._disk_retry_at:
+            return
+        self._disk_retry_at = time.monotonic() + _DISK_RETRY_SEC
+        try:
+            disk = sqlite3.connect(self.path, timeout=1)
+            try:
+                self._memory.backup(disk)
+            finally:
+                disk.close()
+        except sqlite3.Error:
+            return
+        self._memory.close()
+        self._memory, self.problem = None, ""
+        log.info("Alert storage is usable again")
 
     # ── incidents ────────────────────────────────────────────────────────────
+    @_survives_disk_failure
     def report_problem(self, key: str, kind: str, reminder_sec: float, mail: NewMail,
                        down_for: float = 0.0) -> bool:
         """Queue a problem email unless people already know. Returns True if queued."""
@@ -121,11 +183,13 @@ class AlertStore:
             self._queue(db, key, kind, mail, now)
         return True
 
+    @_survives_disk_failure
     def open_incident_age(self, key: str) -> float | None:
         with self._tx() as db:
             row = db.execute("SELECT opened FROM incidents WHERE stream_key=?", (key,)).fetchone()
         return max(0.0, self._now() - row[0]) if row else None
 
+    @_survives_disk_failure
     def report_recovery(self, key: str, mail: NewMail) -> bool:
         """Close the incident and queue the recovery email, if a problem was ever reported."""
         with self._tx() as db:
@@ -139,6 +203,13 @@ class AlertStore:
             self._queue(db, key, "recovered", mail, now)
         return True
 
+    @_survives_disk_failure
+    def notify(self, key: str, mail: NewMail) -> None:
+        """Queue a message that is not about one stream."""
+        with self._tx() as db:
+            self._queue(db, key, "info", mail, self._now())
+
+    @_survives_disk_failure
     def forget(self, key: str) -> None:
         with self._tx() as db:
             db.execute("DELETE FROM incidents WHERE stream_key=?", (key,))
@@ -154,7 +225,8 @@ class AlertStore:
             " VALUES (?,?,?,?,?,?,?,?)",
             (key, m.stream_name, kind, m.recipients, m.subject, m.body, now, max(now, waiting or 0.0)))
 
-    def claim_due(self, settle_sec: float = 2.0, lease_sec: float = 180.0) -> list[Mail]:
+    @_survives_disk_failure
+    def claim_due(self, settle_sec: float = 2.0, lease_sec: float = 300.0) -> list[Mail]:
         """Reserve all mail for one set of recipients. No other instance can take it meanwhile.
 
         ``settle_sec`` waits briefly so that streams failing together share one email.
@@ -179,10 +251,12 @@ class AlertStore:
                 " FROM outbox WHERE recipients=? ORDER BY id", (row[0],)).fetchall()
         return [Mail(*r) for r in rows]
 
+    @_survives_disk_failure
     def delivered(self, mails: list[Mail]) -> None:
         with self._tx() as db:
             db.executemany("DELETE FROM outbox WHERE id=?", [(m.id,) for m in mails])
 
+    @_survives_disk_failure
     def postpone(self, mails: list[Mail], delay_sec: float, recipients: str | None = None) -> None:
         """Retry later, optionally only for the recipients that are still missing."""
         with self._tx() as db:
@@ -191,15 +265,18 @@ class AlertStore:
                 " recipients=COALESCE(?, recipients) WHERE id=?",
                 [(self._now() + delay_sec, recipients, m.id) for m in mails])
 
+    @_survives_disk_failure
     def retry_now(self) -> None:
         with self._tx() as db:
             db.execute("UPDATE outbox SET next_try=0 WHERE claimed_until <= ?", (self._now(),))
 
+    @_survives_disk_failure
     def drop_older_than(self, age_sec: float) -> int:
         with self._tx() as db:
             return db.execute("DELETE FROM outbox WHERE created < ? AND claimed_until <= ?",
                               (self._now() - age_sec, self._now())).rowcount
 
+    @_survives_disk_failure
     def pending(self) -> int:
         with self._tx() as db:
             return db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]

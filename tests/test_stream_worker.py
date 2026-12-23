@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from fakes import wait_for
 
-from loudstream_core.alerts import AlertPolicy
+from loudstream_core.alerts import AlertPolicy, EventKind, StreamAlertState
 from loudstream_core.settings import Settings
 from loudstream_core.stream_worker import DisplayData, StreamWorker, reconnect_delay
 
@@ -30,14 +30,14 @@ def test_receives_measures_and_recovers_from_a_real_stream(station):
         assert worker.copy_display(display) and np.abs(display.waveform).max() > 0.05
 
         station.mode = "silence"
-        assert wait_for(lambda: worker.reading().momentary_lufs < -60)
+        assert wait_for(lambda: worker.reading().silent_sec > 1)
 
         station.mode = "offline"
         assert wait_for(lambda: not worker.reading().connected)
         assert worker.error
 
         station.mode = "tone"
-        assert wait_for(lambda: worker.reading().connected and worker.reading().momentary_lufs > -30)
+        assert wait_for(lambda: worker.reading().connected and worker.reading().silent_sec == 0)
         assert worker.error == ""
     finally:
         worker.stop()
@@ -80,3 +80,108 @@ def test_correlation_sign(clock):
         for _ in range(60):
             worker.process(np.column_stack([x, sign * x]))
         assert worker.levels.correlation == pytest.approx(sign, abs=0.02)
+
+
+RATE = 48000
+TONE = np.column_stack([(8000 * np.sin(np.arange(4800) * 0.13)).astype(np.int16)] * 2)
+QUIET = np.zeros_like(TONE)
+
+
+def feed(worker, pcm, seconds):
+    for _ in range(round(seconds * 10)):
+        worker.process(pcm)
+
+
+def test_silence_is_measured_in_playing_time(clock):
+    """The clock stands still: a whole HLS segment arrives at once."""
+    worker = StreamWorker("http://x", Settings(), clock=clock)
+    feed(worker, TONE, 5)
+    assert worker.reading().silent_sec == 0 and worker.reading().loud_total == pytest.approx(5, abs=0.1)
+    feed(worker, QUIET, 12)
+    assert worker.reading().silent_sec == pytest.approx(11.6, abs=0.2)  # 400 ms loudness window
+
+
+def test_clicks_do_not_interrupt_silence_but_speech_does(clock):
+    worker = StreamWorker("http://x", Settings(), clock=clock)
+    for _ in range(5):
+        feed(worker, QUIET, 4)
+        feed(worker, TONE, 0.3)
+    assert worker.reading().silent_sec > 20 and worker.reading().loud_total == 0
+    feed(worker, TONE, 2)
+    assert worker.reading().silent_sec == 0 and worker.reading().loud_total > 0
+
+
+def test_segmented_audio_lasts_for_its_playing_time(clock):
+    worker = StreamWorker("http://x", Settings(), clock=clock)
+    worker._segmented = True
+    feed(worker, TONE, 12)
+    assert worker.reading().last_audio == pytest.approx(clock.now + 12, abs=0.01)
+    feed(worker, TONE, 60)
+    assert worker.reading().last_audio == clock.now + 20     # never trusted for longer
+
+
+def test_threshold_change_applies_at_once(clock):
+    worker = StreamWorker("http://x", Settings(silence_threshold_lufs=-20), clock=clock)
+    faint = TONE // 40
+    feed(worker, faint, 3)
+    assert worker.reading().silent_sec == pytest.approx(3, abs=0.1)
+    worker.settings = Settings(silence_threshold_lufs=-60)
+    feed(worker, faint, 2)
+    assert worker.reading().silent_sec == 0
+
+
+class Outage:
+    """Run the real reconnect loop of a worker against a scripted server, without real time."""
+
+    def __init__(self, clock, ends_at, connect_sec, confirm=30):
+        self.clock, self.ends_at, self.connect_sec, self.attempts = clock, ends_at, connect_sec, []
+        self.began = clock.now
+        self.worker = StreamWorker("http://x", Settings(alert_confirm_seconds=confirm), clock=clock)
+        self.rules = StreamAlertState(clock.now, AlertPolicy(confirm_sec=confirm))
+        self.kinds = []
+        self.worker._stop = self
+        self.worker._receive = self._attempt
+        self.stopped = False
+
+    def is_set(self): return self.stopped
+
+    def wait(self, seconds):
+        """Stands in for threading.Event.wait: time passes while the monitor keeps checking."""
+        end = self.clock.now + seconds
+        while self.clock.now < end and not self.stopped:
+            self.clock.now = min(end, self.clock.now + 0.25)
+            self.kinds += [e.kind for e in self.rules.update(self.worker.reading(), self.clock.now)]
+
+    def _attempt(self):
+        self.attempts.append(self.clock.now - self.began)
+        if self.attempts[-1] < self.ends_at:
+            raise OSError("refused")
+        self.wait(self.connect_sec)
+        for _ in range(self.worker.settings.alert_confirm_seconds + 5):
+            self.worker.process(TONE)
+            self.wait(1)
+        self.stopped = True
+
+    def run(self):
+        self.worker._run(0)
+        return self
+
+
+@pytest.mark.parametrize("connect_sec", [0.5, 2])
+@pytest.mark.parametrize("seconds", [15, 20, 24, 28, 29])
+def test_outages_below_the_limit_are_never_reported(clock, seconds, connect_sec):
+    """Up to half of all 20 s outages used to be reported as 30 s."""
+    for seed in range(6):
+        random.seed(seed)
+        clock.now = 1000.0
+        assert Outage(clock, seconds, connect_sec).run().kinds == [EventKind.SETTLED]
+
+
+@pytest.mark.parametrize("confirm", [10, 30, 120])
+def test_outages_above_the_limit_are_reported_on_time(clock, confirm):
+    for seed in range(6):
+        random.seed(seed)
+        clock.now = 1000.0
+        outage = Outage(clock, confirm + 2, 0.5, confirm).run()
+        assert outage.kinds == [EventKind.DOWN, EventKind.RECOVERED]
+        assert any(confirm <= at <= confirm + 1.5 for at in outage.attempts)

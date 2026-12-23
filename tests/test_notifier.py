@@ -7,9 +7,11 @@ from loudstream_core.notifier import (
     Delivery,
     MailConfigError,
     Notifier,
+    OutcomeUnknownError,
     SmtpConfig,
     build_message,
     deliver,
+    retry_delay,
     split_recipients,
 )
 from loudstream_core.store import AlertStore, NewMail
@@ -26,9 +28,10 @@ def report(store, key="k", to="a@x.it", kind="down", name="Radio"):
 
 class FakeSend:
     def __init__(self, *outcomes):
-        self.outcomes, self.sent = list(outcomes), []
+        self.outcomes, self.sent, self.identities = list(outcomes), [], []
 
-    def __call__(self, cfg, recipients, subject, body):
+    def __call__(self, cfg, recipients, subject, body, identity):
+        self.identities.append(identity)
         outcome = self.outcomes.pop(0) if self.outcomes else Delivery()
         if isinstance(outcome, Exception):
             raise outcome
@@ -177,3 +180,38 @@ def test_recipient_parsing():
 
 def test_message_serialises_for_smtp():
     assert b"\r\n" in build_message("a@x.it", ["b@x.it"], "s", "b").as_bytes(policy=policy.SMTP)
+
+
+def test_unknown_outcome_is_repeated_rarely_and_recognisably(store, clock):
+    lost = OutcomeUnknownError("no answer")
+    send = FakeSend(lost, lost, lost)
+    n = Notifier(store, ON, send)
+    report(store)
+    clock.now += 3
+    n.process_once()
+    clock.now += 600
+    assert not n.process_once()
+    clock.now += 80000
+    n.process_once()
+    assert len(send.identities) == 2 and len(set(send.identities)) == 1
+    assert build_message("a@x.it", ["b@x.it"], "s", "b", "id1")["Message-ID"] == "<id1@x.it>"
+
+
+@pytest.mark.parametrize("error, seconds", [
+    (OSError("network"), 15), (smtplib.SMTPDataError(451, b"later"), 15),
+    (smtplib.SMTPDataError(554, b"spam"), 900), (smtplib.SMTPSenderRefused(550, b"no", "a@x.it"), 900),
+    (smtplib.SMTPAuthenticationError(535, b"no"), 900), (smtplib.SMTPAuthenticationError(454, b"busy"), 15),
+    (MailConfigError("no host"), 900), (OutcomeUnknownError(), 900)])
+def test_retry_speed_depends_on_the_error(error, seconds):
+    assert retry_delay(error, 0) == seconds
+
+
+def test_notice_about_this_pc_is_not_counted_as_a_stream(store, clock):
+    send = FakeSend()
+    n = Notifier(store, ON, send)
+    store.notify("this-pc", NewMail("This PC", "a@x.it", "PC was offline", "body info"))
+    report(store)
+    clock.now += 3
+    n.process_once()
+    [(_, subject, body)] = send.sent
+    assert "Radio: 2 notifications, now still down" in subject and "body info" in body

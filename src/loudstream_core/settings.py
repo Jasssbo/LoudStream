@@ -76,8 +76,7 @@ class Settings:
 
     def alert_policy(self) -> AlertPolicy:
         return AlertPolicy(confirm_sec=float(self.alert_confirm_seconds),
-                           reminder_sec=self.alert_cooldown_mins * 60.0,
-                           silence_threshold_lufs=float(self.silence_threshold_lufs))
+                           reminder_sec=self.alert_cooldown_mins * 60.0)
 
 
 def _coerce(name: str, value, default):

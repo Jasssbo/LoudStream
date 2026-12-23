@@ -23,6 +23,7 @@ Everything except the GUI is in `src/loudstream_core/`. Each module has one job 
 | `analyzer` | loudness only |
 | `alerts` | decide down / unstable / recovered; pure logic |
 | `notifier` | build and deliver email, retries |
+| `connectivity` | is this PC offline, or the stations? |
 | `store` | incidents and outbox, shared between instances |
 | `settings`, `secrets`, `presets` | user files |
 | `standards` | metering standards: good, borderline or bad values |
@@ -58,7 +59,7 @@ The GUI is being moved from `src/LoudStream.py` into `src/loudstream_gui/`. New 
 ```bash
 pip install -r requirements-dev.txt
 ruff check .
-pytest --ignore=tests/test_gui.py   # about 30 s
+pytest --ignore=tests/test_gui.py   # about 2 min; tests/test_field_failures.py is half of it
 pytest tests/test_gui.py            # about 60 s, real window, stream and mail server
 LOUDSTREAM_HOME=/tmp/ls python src/LoudStream.py   # run without touching your real settings
 ```

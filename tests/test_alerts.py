@@ -12,7 +12,8 @@ class Sim:
 
     def __init__(self, healthy=True, **policy):
         self.now = 1000.0
-        self.last_audio = None
+        self.last_audio = self.failed_at = None
+        self.silent_sec = self.loud_total = 0.0
         self.state = StreamAlertState(self.now, dataclasses.replace(AlertPolicy(), **policy))
         self.events = []
         self.origin = self.now
@@ -22,19 +23,23 @@ class Sim:
             self.events.clear()
         self.origin = self.now
 
-    def _step(self, seconds, connected, fresh, lufs):
+    def _step(self, seconds, connected, fresh, loud=True):
         for _ in range(round(seconds / TICK)):
             self.now += TICK
             if fresh:
                 self.last_audio = self.now
-            reading = Reading(connected, self.last_audio, lufs)
+                self.silent_sec = 0.0 if loud else self.silent_sec + TICK
+                self.loud_total += TICK if loud else 0.0
+            if not connected:
+                self.failed_at = self.now
+            reading = Reading(connected, self.last_audio, self.silent_sec, self.loud_total, self.failed_at)
             self.events += [(self.now - self.origin, e) for e in self.state.update(reading, self.now)]
         return self
 
-    def audio(self, s): return self._step(s, True, True, -18.0)
-    def silence(self, s): return self._step(s, True, True, -70.0)
-    def stall(self, s): return self._step(s, True, False, -18.0)
-    def offline(self, s): return self._step(s, False, False, -18.0)
+    def audio(self, s): return self._step(s, True, True)
+    def silence(self, s): return self._step(s, True, True, loud=False)
+    def stall(self, s): return self._step(s, True, False)
+    def offline(self, s): return self._step(s, False, False)
 
     @property
     def kinds(self): return [e.kind for _, e in self.events]
@@ -165,9 +170,38 @@ def test_sleep_of_the_monitoring_pc_is_not_an_outage():
     assert sim.kinds == []
 
 
-def test_nan_loudness_counts_as_silence():
+def test_quiet_programme_with_long_pauses_is_not_unstable():
+    """6 s pauses after 20 s of sound used to send an "unstable" email."""
     sim = Sim()
-    sim._step(60, True, True, float("nan"))
+    for _ in range(60):
+        sim.audio(20).silence(6)
+    assert sim.kinds == [] and sim.state.state is State.UP
+
+
+def test_quiet_programme_can_recover_from_an_outage():
+    sim = Sim().offline(60)
+    for _ in range(4):
+        sim.audio(20).silence(6)
+    assert sim.kinds == [EventKind.DOWN, EventKind.RECOVERED]
+
+
+def test_waiting_for_the_next_attempt_is_not_evidence_of_an_outage():
+    sim = Sim().offline(20)
+    failed = sim.failed_at
+    for _ in range(round(15 / TICK)):       # nobody has tried again yet
+        sim.now += TICK
+        sim.events += [(0, e) for e in sim.state.update(
+            Reading(False, sim.last_audio, 0, sim.loud_total, failed), sim.now)]
+    assert sim.audio(60).kinds == [EventKind.SETTLED]
+
+
+def test_a_hanging_attempt_does_not_hide_an_outage_for_ever():
+    sim = Sim().offline(1)
+    failed = sim.failed_at
+    for _ in range(round(95 / TICK)):
+        sim.now += TICK
+        sim.events += [(0, e) for e in sim.state.update(
+            Reading(False, sim.last_audio, 0, sim.loud_total, failed), sim.now)]
     assert sim.kinds == [EventKind.DOWN]
 
 

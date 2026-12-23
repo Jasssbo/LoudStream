@@ -1,5 +1,6 @@
 """Email delivery. A message leaves the outbox only after the mail server accepted it."""
 
+import hashlib
 import logging
 import re
 import smtplib
@@ -17,8 +18,36 @@ log = logging.getLogger(__name__)
 _ADDRESS = re.compile(r"^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$")
 _RETRY_SEC = (15, 30, 60, 120, 300)
 _AUTH_RETRY_SEC = 900       # repeating a wrong password quickly can lock the account
+_REJECTED_RETRY_SEC = (900, 1800, 3600)     # a final "no", or an unknown outcome
 _EXPIRE_SEC = 86400
 SMTP_TIMEOUT_SEC = 15
+# Servers may scan a message before they confirm it. Giving up earlier means sending it again.
+# Must stay well below the lease of AlertStore.claim_due.
+CONFIRMATION_TIMEOUT_SEC = 150
+
+
+class OutcomeUnknownError(Exception):
+    """The message was handed over, but the server never said whether it took it."""
+
+
+class _PatientData:
+    def data(self, msg):
+        self.sock.settimeout(CONFIRMATION_TIMEOUT_SEC)
+        try:
+            return super().data(msg)
+        except (OSError, smtplib.SMTPServerDisconnected) as exc:
+            raise OutcomeUnknownError(f"The mail server did not confirm the message ({exc})") from exc
+        finally:
+            if self.sock:
+                self.sock.settimeout(SMTP_TIMEOUT_SEC)
+
+
+class _Smtp(_PatientData, smtplib.SMTP):
+    pass
+
+
+class _SmtpSsl(_PatientData, smtplib.SMTP_SSL):
+    pass
 
 
 class MailConfigError(Exception):
@@ -80,28 +109,31 @@ def split_recipients(text: str) -> tuple[list[str], list[str]]:
     return [p for p in parts if _ADDRESS.match(p)], [p for p in parts if not _ADDRESS.match(p)]
 
 
-def build_message(sender: str, recipients: list[str], subject: str, body: str) -> EmailMessage:
+def build_message(sender: str, recipients: list[str], subject: str, body: str,
+                  identity: str = "") -> EmailMessage:
+    """``identity`` stays the same when a message is repeated, so that mail systems can drop the copy."""
     msg = EmailMessage()
     msg["From"] = sender
     msg["To"] = ", ".join(recipients)
     msg["Subject"] = one_line(subject)
     msg["Date"] = formatdate(localtime=True)
-    msg["Message-ID"] = make_msgid(domain=sender.rpartition("@")[2])
+    domain = sender.rpartition("@")[2]
+    msg["Message-ID"] = f"<{identity}@{domain}>" if identity else make_msgid(domain=domain)
     msg["Auto-Submitted"] = "auto-generated"  # stops out-of-office replies
     msg.set_content(body)
     return msg
 
 
-def deliver(cfg: SmtpConfig, recipients: list[str], subject: str, body: str) -> Delivery:
+def deliver(cfg: SmtpConfig, recipients: list[str], subject: str, body: str, identity: str = "") -> Delivery:
     """Send once. Raises OSError/SMTPException if nobody received it."""
     cfg.check()
     sender = cfg.from_address
-    msg = build_message(sender, recipients, subject, body)
+    msg = build_message(sender, recipients, subject, body, identity)
     context = ssl.create_default_context()
     if cfg.security == "ssl":
-        server = smtplib.SMTP_SSL(cfg.host, cfg.port, timeout=SMTP_TIMEOUT_SEC, context=context)
+        server = _SmtpSsl(cfg.host, cfg.port, timeout=SMTP_TIMEOUT_SEC, context=context)
     else:
-        server = smtplib.SMTP(cfg.host, cfg.port, timeout=SMTP_TIMEOUT_SEC)
+        server = _Smtp(cfg.host, cfg.port, timeout=SMTP_TIMEOUT_SEC)
     try:
         if cfg.security == "starttls":
             server.starttls(context=context)
@@ -130,14 +162,36 @@ def describe_error(exc: Exception) -> str:
     return str(exc) or type(exc).__name__
 
 
+def retry_delay(exc: Exception, attempts: int) -> int:
+    """Quick for a network fault. Slow where repeating cannot help or could do harm."""
+    def step(schedule):
+        return schedule[min(attempts, len(schedule) - 1)]
+    code = getattr(exc, "smtp_code", 0)
+    if isinstance(exc, (MailConfigError, smtplib.SMTPNotSupportedError)):
+        return _AUTH_RETRY_SEC
+    if isinstance(exc, smtplib.SMTPAuthenticationError) and code >= 500:
+        return _AUTH_RETRY_SEC
+    if isinstance(exc, OutcomeUnknownError) or code >= 500:
+        return step(_REJECTED_RETRY_SEC)
+    return step(_RETRY_SEC)
+
+
+def identity_of(mails: list[Mail]) -> str:
+    text = ";".join(f"{m.stream_key}/{m.kind}/{m.id}/{m.created}" for m in mails)
+    return hashlib.sha256(text.encode()).hexdigest()[:40]
+
+
 def combine(mails: list[Mail]) -> tuple[str, str]:
     """One subject and body for everything waiting for the same people, oldest first."""
     if len(mails) == 1:
         return mails[0].subject, mails[0].body
-    names = list(dict.fromkeys(m.stream_name for m in mails))
-    last = {m.stream_key: m.kind for m in mails}
+    names = list(dict.fromkeys(m.stream_name for m in mails if m.kind != "info"))
+    last = {m.stream_key: m.kind for m in mails if m.kind != "info"}
+    if not last:
+        return mails[-1].subject, "\n\n".join(m.body for m in mails)
     if len(last) == 1:
-        state = "recovered" if mails[-1].kind == "recovered" else f"still {mails[-1].kind}"
+        [kind] = last.values()
+        state = "recovered" if kind == "recovered" else f"still {kind}"
         subject = f"[LoudStream] {names[0]}: {len(mails)} notifications, now {state}"
     else:
         shown = ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
@@ -212,18 +266,17 @@ class Notifier:
             return False
         recipients = mails[0].recipients.split(", ")
         subject, body = combine(mails)
-        delay = _RETRY_SEC[min(mails[0].attempts, len(_RETRY_SEC) - 1)]
         try:
-            result = self._send(cfg, recipients, subject, body)
+            result = self._send(cfg, recipients, subject, body, identity_of(mails))
         except Exception as exc:
-            if isinstance(exc, (smtplib.SMTPAuthenticationError, MailConfigError)):
-                delay = _AUTH_RETRY_SEC
+            delay = retry_delay(exc, mails[0].attempts)
             self._error = describe_error(exc)
             log.error("Email not sent, next try in %ds: %s", delay, self._error)
             self._store.postpone(mails, delay)
         else:
             if result.retry:
-                self._store.postpone(mails, delay, ", ".join(result.retry))
+                self._store.postpone(mails, _RETRY_SEC[min(mails[0].attempts, len(_RETRY_SEC) - 1)],
+                                     ", ".join(result.retry))
             else:
                 self._store.delivered(mails)
             self._error = f"Refused by the mail server: {result.describe()}" if result.refused else ""

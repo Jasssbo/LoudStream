@@ -22,7 +22,7 @@ Mostra forma d'onda, spettro, loudness short-term e correlazione stereo di ogni 
 
 ## Allarmi
 
-> **LoudStream deve restare aperto per inviare gli allarmi.** Non può avvisare se si fermano il programma, il PC o l'intera connessione internet. Se cade solo la connessione, le email restano in attesa e partono quando torna.
+> **LoudStream deve restare aperto per inviare gli allarmi.** Non può avvisare se si fermano il programma o il PC. Se il PC perde la connessione internet, vieni avvisato quando torna.
 
 | Situazione | Cosa ricevi |
 | :--- | :--- |
@@ -32,10 +32,13 @@ Mostra forma d'onda, spettro, loudness short-term e correlazione stereo di ogni 
 | Ancora fermo dopo il tempo di ripetizione (60 min) | Un promemoria |
 | Brevi interruzioni | Nulla; vengono scritte nel log |
 
-È un problema: stream disconnesso, connesso ma senza dati audio per 10 s, oppure sotto la soglia di silenzio (-40 LUFS) per 5 s. Le normali pause del parlato non contano. I 30 secondi partono dall'inizio del problema e si possono cambiare nelle opzioni.
+È un problema: stream disconnesso, connesso ma senza dati audio per 10 s, oppure sotto la soglia di silenzio (-40 LUFS) per 10 s. Le pause più brevi e i singoli click non contano. I 30 secondi partono dall'inizio del problema e si possono cambiare nelle opzioni.
 
 - Le email restano su disco finché il server di posta non le accetta, vengono ritentate fino a 24 ore e sopravvivono a un riavvio.
-- Gli stream che cadono insieme condividono una sola email.
+- Gli stream che cadono insieme condividono una sola email, se hanno gli stessi destinatari.
+- Se non sono raggiungibili né gli stream né il server di posta, è offline il PC di monitoraggio. Le radio non vengono incolpate: i destinatari globali ricevono una sola email quando la connessione torna.
+- Un'interruzione più breve del limite non viene segnalata, anche se è finita tra due tentativi di connessione.
+- Con il disco pieno gli allarmi continuano dalla memoria e la finestra mostra un avviso.
 - Più istanze di LoudStream dello stesso utente non inviano due volte lo stesso allarme.
 - Se le email non partono, la finestra lo segnala in rosso.
 

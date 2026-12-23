@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from loudstream_core.alerts import Problem, Reading, State
+from loudstream_core.connectivity import ConnectionCheck
 from loudstream_core.monitor import Monitor, fill_template, format_duration, smtp_config
 from loudstream_core.notifier import Delivery, Notifier
 from loudstream_core.settings import Settings
@@ -21,26 +22,27 @@ class FakeWorker:
 
     def __init__(self, url, settings):
         self.url, self.settings, self.error = url, settings, ""
-        self.connected, self.last_audio, self.lufs = False, None, -18.0
+        self.connected, self.last_audio, self.loud, self.failed_at = False, None, 0.0, None
 
     def start(self, delay=0.0): pass
     def stop(self): pass
-    def reading(self): return Reading(self.connected, self.last_audio, self.lufs)
+    def reading(self): return Reading(self.connected, self.last_audio, 0.0, self.loud, self.failed_at)
 
 
 class Rig:
     def __init__(self, path, clock, settings=SETTINGS):
-        self.clock, self.sent, self.failing = clock, [], False
+        self.clock, self.sent, self.failing, self.online = clock, [], False, True
         self.store = AlertStore(path, clock)
         self.notifier = Notifier(self.store, smtp_config(settings), self._send)
         self.workers = {}
-        self.monitor = Monitor(settings, self.store, self.notifier, clock, clock, self._worker)
+        self.monitor = Monitor(settings, self.store, self.notifier, clock, clock, self._worker,
+                               ConnectionCheck(lambda host, port: self.online, run=lambda work: work()))
 
     def _worker(self, url, settings):
         self.workers[url] = FakeWorker(url, settings)
         return self.workers[url]
 
-    def _send(self, cfg, recipients, subject, body):
+    def _send(self, cfg, recipients, subject, body, identity):
         if self.failing:
             raise OSError("network unreachable")
         self.sent.append((recipients, subject, body))
@@ -53,6 +55,9 @@ class Rig:
                 w.connected = up
                 if up:
                     w.last_audio = self.clock.now
+                    w.loud += 0.5
+                else:
+                    w.failed_at = self.clock.now
             self.monitor.tick()
             while self.notifier.process_once():
                 pass
@@ -157,6 +162,58 @@ def test_failure_in_one_stream_does_not_stop_the_others(rig):
     rig.run(60, up=False)
     assert len(rig.sent) == 1 and rig.subjects[0].endswith("B")
     assert "division" in rig.monitor.health.error
+
+
+def sixteen(rig):
+    for i in range(16):
+        rig.monitor.add(f"http://host{i}/live", f"R{i}", f"tech{i}@radio.it")
+    return rig.run(60)
+
+
+def test_failure_of_this_pc_is_not_blamed_on_the_stations(rig):
+    """A 60 s cut of the monitor's own connection used to send 32 emails."""
+    sixteen(rig)
+    rig.online, rig.failing = False, True
+    rig.run(60, up=False)
+    assert "offline" in rig.monitor.health.error
+    rig.online = rig.failing = False
+    rig.run(4, up=False).run(120)
+    [(recipients, subject, body)] = rig.sent
+    assert recipients == ["ops@radio.it"] and "this PC was offline" in subject
+    assert "16 stream" in body and rig.monitor.health.error == ""
+
+
+def test_stream_still_down_after_this_pc_returns_is_reported(rig):
+    sixteen(rig)
+    rig.online, rig.failing = False, True
+    rig.run(60, up=False)
+    rig.online = rig.failing = False
+    dead = rig.workers.pop("http://host3/live")
+    rig.run(200)
+    assert dead.connected is False
+    assert sorted("R3" in s for s in rig.subjects) == [False, True]
+
+
+def test_short_cut_of_this_pc_sends_nothing(rig):
+    sixteen(rig)
+    rig.online = False
+    rig.run(20, up=False)
+    rig.online = True
+    assert rig.run(200).sent == []
+
+
+def test_all_stations_down_while_this_pc_is_online_is_reported_with_a_hint(rig):
+    sixteen(rig)
+    rig.run(40, up=False)
+    assert len(rig.sent) == 16
+    assert "on 16 different servers" in rig.sent[-1][2]
+
+
+def test_one_station_down_has_no_hint(rig):
+    sixteen(rig)
+    rig.workers.pop("http://host3/live").connected = False
+    rig.run(120)
+    assert rig.sent and "different servers" not in rig.sent[0][2]
 
 
 def test_removed_stream_sends_nothing(rig):

@@ -34,6 +34,20 @@ _CHUNK_SEC = 0.1
 _RECONNECT_SEC = (1, 2, 5, 5, 5, 10, 30)
 _STABLE_CONNECTION_SEC = 10.0
 
+# FFmpeg's socket timeouts see only a silent network. These also end a connection on which data
+# arrives but no audio comes out, e.g. after the encoder was replaced by another codec.
+_OPEN_TIMEOUT_SEC = 20.0
+_READ_TIMEOUT_SEC = 25.0
+_UNDECODABLE_SEC = 5.0
+
+# Segmented formats deliver many seconds at once and then nothing. Received audio counts as
+# lasting for its playing time, up to this limit.
+_SEGMENTED_FORMATS = {"hls", "dash"}
+_MAX_AHEAD_SEC = 20.0
+
+# Shorter sounds are clicks or beeps, and do not end a silence
+_BLIP_SEC = 1.0
+
 _STREAM_OPTIONS = {
     "timeout": "15000000",      # µs
     "rw_timeout": "15000000",
@@ -94,7 +108,9 @@ class StreamWorker:
         # Shared with other threads, guarded by _lock
         self._connected = False
         self._last_audio: float | None = None
-        self._momentary = FLOOR_LUFS
+        self._silent_sec = 0.0
+        self._loud_total = 0.0
+        self._failed_at: float | None = None
         self._levels = Levels()
         self._error = ""
         self._version = 0
@@ -119,7 +135,8 @@ class StreamWorker:
     # ── results ──────────────────────────────────────────────────────────────
     def reading(self) -> Reading:
         with self._lock:
-            return Reading(self._connected, self._last_audio, self._momentary)
+            return Reading(self._connected, self._last_audio, self._silent_sec, self._loud_total,
+                           self._failed_at)
 
     @property
     def levels(self) -> Levels:
@@ -146,6 +163,7 @@ class StreamWorker:
     def _run(self, delay: float) -> None:
         failures, logged = 0, ""
         self._stop.wait(delay)
+        started = self._clock()
         while not self._stop.is_set():
             self._live_since = None
             try:
@@ -155,14 +173,22 @@ class StreamWorker:
                 message = str(exc) or type(exc).__name__
             if self._stop.is_set():
                 break
+            now = self._clock()
             with self._lock:
                 self._connected = False
                 self._error = message
+                self._failed_at = now
                 last_audio = self._last_audio
             # Only a connection that lasted earns a fresh start of the retry schedule.
-            if self._live_since is not None and last_audio - self._live_since >= _STABLE_CONNECTION_SEC:
+            if self._live_since is not None and self._heard_at - self._live_since >= _STABLE_CONNECTION_SEC:
                 failures = 0
             wait = reconnect_delay(failures)
+            # An outage is reported only if an attempt fails after the confirmation time: be there
+            # at that moment, or an outage that ended during a long wait would be reported.
+            due = (last_audio if last_audio is not None else started) \
+                + self.settings.alert_confirm_seconds + 0.5 - now
+            if 0 < due < wait:
+                wait = due
             if message != logged or self._live_since is not None:  # not once per retry, for days
                 logged = message
                 log.warning("%s: %s; retrying", urllib.parse.urlsplit(self.url).hostname, message)
@@ -174,11 +200,16 @@ class StreamWorker:
     def _receive(self) -> None:
         """Decode and measure until the connection ends."""
         cfg = self.settings
-        with self._open(self.url, options={
+        try:
+            container = self._open(self.url, timeout=(_OPEN_TIMEOUT_SEC, _READ_TIMEOUT_SEC), options={
                 **_STREAM_OPTIONS, "probesize": str(cfg.probesize),
-                "analyzeduration": str(cfg.analyzeduration)}) as container:
+                "analyzeduration": str(cfg.analyzeduration)})
+        except av.ExitError as exc:
+            raise TimeoutError("No audio stream found in time") from exc
+        with container:
             if not container.streams.audio:
                 raise ValueError("No audio in this stream")
+            self._segmented = not _SEGMENTED_FORMATS.isdisjoint(container.format.name.split(","))
             source = container.streams.audio[0]
             rate = source.codec_context.sample_rate or 48000
             self._reset_dsp(rate)
@@ -186,13 +217,23 @@ class StreamWorker:
             target = int(rate * _CHUNK_SEC)
             parts: list[np.ndarray] = []
             frames = 0
-            for packet in container.demux(source):
+            damaged_since: float | None = None
+            for packet in self._packets(container, source):
                 if self._stop.is_set():
                     return
                 try:
                     decoded = [out for frame in packet.decode() for out in resampler.resample(frame)]
-                except av.FFmpegError:
-                    continue  # damaged packet; if all are damaged the stream is reported as stalled
+                except av.FFmpegError as exc:
+                    decoded = []
+                    error = exc
+                else:
+                    error = None
+                if decoded:
+                    damaged_since = None
+                elif damaged_since is None:
+                    damaged_since = self._clock()
+                elif self._clock() - damaged_since >= _UNDECODABLE_SEC:
+                    raise ValueError("The audio data cannot be decoded") from error
                 for frame in decoded:
                     parts.append(frame.to_ndarray().reshape(-1, 2))
                     frames += len(parts[-1])
@@ -200,7 +241,14 @@ class StreamWorker:
                     self.process(np.concatenate(parts))
                     parts, frames = [], 0
                     if self._live_since is None:
-                        self._live_since = self._last_audio
+                        self._live_since = self._heard_at
+
+    @staticmethod
+    def _packets(container, source):
+        try:
+            yield from container.demux(source)
+        except av.ExitError as exc:
+            raise TimeoutError("Connected, but no audio arrived in time") from exc
 
     # ── measurement ──────────────────────────────────────────────────────────
     def _reset_dsp(self, rate: int) -> None:
@@ -210,8 +258,12 @@ class StreamWorker:
         self._wave = np.zeros((2, WAVEFORM_HISTORY), np.float32)
         self._spec = np.full((2, SPECTRUM_BINS), SPECTRUM_FLOOR_DB, np.float32)
         self._last_fft = -math.inf
+        self._loud_run = 0.0
+        self._heard_at = 0.0        # when audio was last processed
+        self._segmented = False
         with self._lock:
             self.sample_rate = rate
+            self._silent_sec = 0.0
 
     def process(self, pcm: np.ndarray) -> None:
         """Measure a block of ``(frames, 2)`` int16 samples and publish the results."""
@@ -225,15 +277,33 @@ class StreamWorker:
         if now - self._last_fft >= _SPECTRUM_INTERVAL_SEC:
             self._last_fft = now
             self._update_spectrum()
+        self._heard_at = now
         with self._lock:
             self._connected = True
             self._error = ""
-            self._last_audio = now
-            self._momentary = self.analyzer.momentary
+            self._count_silence(len(pcm) / self.analyzer.sample_rate, now)
             self._levels = Levels(short_term, self._corr)
             self._shown_wave[:] = self._wave
             self._shown_spec[:] = self._spec
             self._version += 1
+
+    def _count_silence(self, duration: float, now: float) -> None:
+        """Measured in playing time: it must not matter whether audio arrives evenly or in bursts."""
+        if self._segmented:
+            self._last_audio = min(max(self._last_audio or now, now) + duration, now + _MAX_AHEAD_SEC)
+        else:
+            self._last_audio = now
+        if not self.analyzer.momentary > self.settings.silence_threshold_lufs:  # also true for NaN
+            self._loud_run = 0.0
+            self._silent_sec += duration
+            return
+        self._loud_run += duration
+        if self._loud_run < _BLIP_SEC:
+            self._silent_sec += duration if self._silent_sec else 0.0
+        else:
+            self._silent_sec = 0.0
+        if not self._silent_sec:
+            self._loud_total += duration
 
     def _update_correlation(self, audio: np.ndarray) -> None:
         left, right = audio[:, 0], audio[:, 1]

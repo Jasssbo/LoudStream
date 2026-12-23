@@ -38,21 +38,25 @@ class EventKind(Enum):
 class AlertPolicy:
     confirm_sec: float = 30.0
     reminder_sec: float = 3600.0
-    silence_threshold_lufs: float = -40.0
-    silence_min_sec: float = 5.0       # shorter quiet passages are normal programme pauses
+    silence_min_sec: float = 10.0      # shorter quiet passages are normal programme pauses
     stall_sec: float = 10.0
-    late_data_sec: float = 2.0         # audio later than this no longer proves the stream is up
+    evidence_sec: float = 60.0         # wait at most this long for a failed connection attempt
     drops_for_unstable: int = 3
     monitor_gap_sec: float = 15.0      # the monitor itself was paused (e.g. PC asleep)
 
 
 @dataclass(frozen=True)
 class Reading:
-    """What is known about a stream at one instant. ``last_audio`` uses the caller's clock."""
+    """What is known about a stream at one instant. Times use the caller's clock.
+
+    Silence is given as playing time, because HLS delivers many seconds of audio at once.
+    """
 
     connected: bool
-    last_audio: float | None = None
-    momentary_lufs: float = -70.0
+    last_audio: float | None = None     # until when the received audio lasts
+    silent_sec: float = 0.0             # length of the silence at its end
+    loud_total: float = 0.0             # all sound heard so far; grows while audio is good
+    failed_at: float | None = None      # last failed connection or connection attempt
 
 
 @dataclass(frozen=True)
@@ -73,7 +77,8 @@ class StreamAlertState:
         self._incident_started = started_at
         self._down_since: float | None = started_at
         self._up_since: float | None = None
-        self._silent_since: float | None = None
+        self._loud_total = 0.0
+        self._loud_at = started_at          # when sound was last received
         self._ignore_before = started_at
         self._last_update = started_at
         self._last_report = started_at
@@ -90,40 +95,48 @@ class StreamAlertState:
             self._forgive_gap(now)
         self._last_update = now
 
-        problem, onset, good = self._classify(reading, now)
+        good = reading.connected and reading.loud_total > self._loud_total
+        self._loud_total = reading.loud_total
+        if good:
+            self._loud_at = now
+            if self._down_since is not None:
+                self._down_since = None
+                self._up_since = now
+            elif self._up_since is None:
+                self._up_since = now
+
+        # Neither sound nor a problem (short pause, late data) keeps the current direction.
+        problem, onset = self._classify(reading, now)
         if problem is not None:
             self.problem = problem
             self._up_since = None
             if self._down_since is None:
                 self._start_drop(onset, now)
-        elif good and self._down_since is not None:
-            self._down_since = None
-            self._up_since = now
-        elif good and self._up_since is None:
-            self._up_since = now
-        # Neither bad nor good (short pause, late data): keep the current direction.
-        return self._evaluate(now, good)
+        return self._evaluate(reading, now, good)
 
-    def _classify(self, r: Reading, now: float) -> tuple[Problem | None, float, bool]:
-        """Return (confirmed problem, when it began, whether audio is positively good)."""
+    def _classify(self, r: Reading, now: float) -> tuple[Problem | None, float]:
+        """Return the problem, if any, and when it began."""
         p = self.policy
         heard = max(r.last_audio if r.last_audio is not None else self._ignore_before, self._ignore_before)
         if not r.connected:
-            self._silent_since = None
-            return Problem.DISCONNECTED, heard, False
+            return Problem.DISCONNECTED, heard
         if now - heard >= p.stall_sec:
-            self._silent_since = None
-            return Problem.STALLED, heard, False
-        if not r.momentary_lufs > p.silence_threshold_lufs:  # also true for NaN
-            if self._silent_since is None:
-                self._silent_since = now
-            if now - self._silent_since >= p.silence_min_sec:
-                return Problem.SILENCE, self._silent_since, False
-            return None, now, False
-        if now - heard > p.late_data_sec:
-            return None, now, False
-        self._silent_since = None
-        return None, now, True
+            return Problem.STALLED, heard
+        if r.silent_sec >= p.silence_min_sec:
+            return Problem.SILENCE, max(heard - r.silent_sec, self._loud_at, self._ignore_before)
+        return None, now
+
+    def _confirmed(self, r: Reading, now: float) -> bool:
+        """Whether the problem lasted long enough, as far as anyone can know.
+
+        While disconnected, only a failed attempt proves that the stream is still down. Without
+        this, an outage that ended while waiting for the next attempt would be reported.
+        """
+        lasted = now - self._down_since
+        p = self.policy
+        if self.problem is Problem.DISCONNECTED and lasted < p.confirm_sec + p.evidence_sec:
+            lasted = (r.failed_at if r.failed_at is not None else self._down_since) - self._down_since
+        return lasted >= p.confirm_sec
 
     def _start_drop(self, onset: float, now: float) -> None:
         self._down_since = min(onset, now)
@@ -134,11 +147,11 @@ class StreamAlertState:
             self.drops = 0
         self.drops += 1
 
-    def _evaluate(self, now: float, good: bool) -> list[AlertEvent]:
+    def _evaluate(self, r: Reading, now: float, good: bool) -> list[AlertEvent]:
         p = self.policy
         if self._down_since is not None:
             if self.state is not State.DOWN:
-                if now - self._down_since >= p.confirm_sec:
+                if self._confirmed(r, now):
                     self.state = State.DOWN
                     self._last_report = now
                     return [self._event(EventKind.DOWN, now - self._down_since)]
@@ -165,7 +178,6 @@ class StreamAlertState:
     def _forgive_gap(self, now: float) -> None:
         """Nothing was observed during the gap, so no confirmation time may be earned in it."""
         self._ignore_before = now
-        self._silent_since = None
         if self._down_since is not None and self.state is not State.DOWN:
             self._down_since = now
         if self._up_since is not None:

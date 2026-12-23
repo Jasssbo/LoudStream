@@ -8,10 +8,12 @@ import itertools
 import logging
 import threading
 import time
+import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass
 
 from .alerts import EventKind, Problem, State, StreamAlertState
+from .connectivity import ConnectionCheck
 from .notifier import MailHealth, Notifier, SmtpConfig, split_recipients
 from .settings import Settings
 from .store import AlertStore, NewMail, stream_key
@@ -20,6 +22,17 @@ from .stream_worker import DisplayData, Levels, StreamWorker
 log = logging.getLogger(__name__)
 
 TICK_SEC = 0.25
+# After this PC was offline: longest wait until every stream has been tried again
+_RECONNECT_GRACE_SEC = 40.0
+_NO_AUDIO = (Problem.DISCONNECTED, Problem.STALLED)
+_OFFLINE_SUBJECT = "[LoudStream] Monitoring was interrupted: this PC was offline"
+_OFFLINE_BODY = ("LoudStream could reach neither the mail server nor any of its {count} stream(s).\n"
+                 "The fault was most likely the connection of the monitoring PC, not the stations.\n\n"
+                 "From: {start}\nUntil: {end}\n\n"
+                 "The streams were not monitored in this time. "
+                 "A stream that is still down gets its own alert.\n")
+_TOGETHER_NOTE = ("\nNote: all {count} monitored streams, on {hosts} different servers, "
+                  "have a problem right now.\nPlease check the connection of the monitoring PC as well.\n")
 _KIND_OF_STATE = {State.DOWN: "down", State.UNSTABLE: "unstable"}
 
 
@@ -46,6 +59,10 @@ def format_duration(seconds: float) -> str:
     return f"{minutes}m {secs:02d}s" if minutes else f"{secs}s"
 
 
+def _timestamp(wall: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(wall))
+
+
 def fill_template(template: str, **values: str) -> str:
     """Replace known {placeholders} only; user text with other braces is left alone."""
     for name, value in values.items():
@@ -66,7 +83,8 @@ class _Stream:
 class Monitor:
     def __init__(self, settings: Settings, store: AlertStore, notifier: Notifier,
                  clock: Callable[[], float] = time.monotonic, wall_clock: Callable[[], float] = time.time,
-                 worker_factory: Callable[..., StreamWorker] = StreamWorker):
+                 worker_factory: Callable[..., StreamWorker] = StreamWorker,
+                 connection: ConnectionCheck | None = None):
         self._settings = settings
         self._store, self._notifier = store, notifier
         self._clock, self._wall, self._new_worker = clock, wall_clock, worker_factory
@@ -76,6 +94,8 @@ class Monitor:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._problem = ""
+        self._connection = connection or ConnectionCheck()
+        self._held_back = False     # an alert was withheld because this PC is offline
 
     # ── commands ─────────────────────────────────────────────────────────────
     def start(self) -> None:
@@ -139,6 +159,11 @@ class Monitor:
         """What prevents alert emails from arriving, if anything."""
         mail = self._notifier.health
         s = self._settings
+        if self._connection.offline_since is not None:
+            return MailHealth("This PC seems to be offline: no stream and no mail server can be reached",
+                              mail.pending)
+        if self._store.problem:
+            return MailHealth(self._store.problem, mail.pending)
         if self._problem or mail.error or not (s.silence_alerts_enabled and s.smtp_enabled):
             return MailHealth(self._problem or mail.error, mail.pending)
         with self._lock:
@@ -164,7 +189,36 @@ class Monitor:
                 if not self._problem:
                     log.exception("Could not check stream '%s'", stream.name)
                 problem = f"Alert problem: {exc}"
+        try:
+            self._check_connection(streams)
+        except Exception as exc:
+            log.exception("Could not check the connection of this PC")
+            problem = problem or f"Alert problem: {exc}"
         self._problem = problem
+
+    def _check_connection(self, streams: list[_Stream]) -> None:
+        s, now = self._settings, self._clock()
+        witness = (s.smtp_host, s.smtp_port) if s.smtp_enabled and s.smtp_host else None
+        all_missing = bool(streams) and all(x.snapshot.problem in _NO_AUDIO for x in streams)
+        since = self._connection.update(all_missing, witness, now)
+        if since is None:
+            return
+        held, self._held_back = self._held_back, False
+        recipients = ", ".join(split_recipients(s.global_alert_email)[0])
+        if held and recipients and s.silence_alerts_enabled:
+            end = self._wall()
+            self._store.notify("this-pc", NewMail("This PC", recipients, _OFFLINE_SUBJECT, fill_template(
+                _OFFLINE_BODY, count=str(len(streams)), start=_timestamp(end - (now - since)),
+                end=_timestamp(end))))
+
+    def _failed_together(self) -> str:
+        """A hint for the reader when every stream has a problem at the same time."""
+        with self._lock:
+            streams = list(self._streams.values())
+        hosts = {urllib.parse.urlsplit(x.url).hostname for x in streams}
+        if len(hosts) < 2 or any(x.alert.state is State.UP for x in streams):
+            return ""
+        return fill_template(_TOGETHER_NOTE, count=str(len(streams)), hosts=str(len(hosts)))
 
     def _check(self, stream: _Stream) -> None:
         now = self._clock()
@@ -187,13 +241,17 @@ class Monitor:
         # Compare states instead of relying on events: a problem that began while email was off,
         # or while the store was failing, is still reported as soon as it can be.
         kind = _KIND_OF_STATE.get(alert.state)
-        if kind and can_mail and (stream.reported != kind or EventKind.REMINDER in kinds):
+        news = kind and can_mail and (stream.reported != kind or EventKind.REMINDER in kinds)
+        if news and self._connection.blames_this_pc(now, alert.policy.confirm_sec + _RECONNECT_GRACE_SEC):
+            self._held_back = True      # reported later if the stream is still down then
+        elif news:
             first_notice = kind == "down" and stream.reported != "down"
             lasted = (down_for if first_notice else 0.0) or alert.incident_for(now)
             subject, body = ((s.alert_subject, s.alert_body) if kind == "down"
                              else (s.unstable_subject, s.unstable_body))
             self._store.report_problem(stream.key, kind, s.alert_cooldown_mins * 60.0,
-                                       self._mail(stream, recipients, subject, body, alert.problem, lasted),
+                                       self._mail(stream, recipients, subject, body + self._failed_together(),
+                                                  alert.problem, lasted),
                                        alert.incident_for(now))
             stream.reported = kind
 
@@ -221,7 +279,6 @@ class Monitor:
             reason += f" ({stream.worker.error})"
         values = {
             "stream_name": name, "stream_url": stream.url, "down_duration": format_duration(lasted),
-            "reason": reason, "time": time.strftime(
-                "%Y-%m-%d %H:%M:%S", time.localtime(self._wall())),
+            "reason": reason, "time": _timestamp(self._wall()),
         }
         return NewMail(name, recipients, fill_template(subject, **values), fill_template(body, **values))

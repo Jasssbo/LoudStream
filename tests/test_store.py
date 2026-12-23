@@ -54,7 +54,7 @@ def test_claimed_mail_is_invisible_to_others_until_the_lease_ends(path, clock):
     clock.now += 3
     assert len(a.claim_due()) == 1
     assert b.claim_due() == []
-    clock.now += 200  # instance a crashed while sending
+    clock.now += 301  # instance a crashed while sending
     assert len(b.claim_due()) == 1
 
 
@@ -102,3 +102,37 @@ def test_real_processes_racing_queue_each_alert_once(path):
         w.join(10)
     assert sum(counts) == 20
     assert AlertStore(path).pending() == 20
+
+
+class FullDisk:
+    """Lets sqlite fail like a full disk for every write to the file."""
+
+    def __init__(self, monkeypatch):
+        self.full, real = True, sqlite3.connect
+
+        def connect(target, *args, **kwargs):
+            db = real(target, *args, **kwargs)
+            if self.full and target != ":memory:":
+                db.execute("PRAGMA query_only = ON")    # fails with the same error class
+            return db
+        monkeypatch.setattr(sqlite3, "connect", connect)
+
+
+def test_full_disk_does_not_stop_alerts(path, clock, monkeypatch):
+    """No email at all was sent when the database could not be written."""
+    store = AlertStore(path, clock)
+    store.report_problem("old", "down", 3600, MAIL)
+    disk = FullDisk(monkeypatch)
+    assert store.report_problem("new", "down", 3600, MAIL)
+    assert "not usable" in store.problem
+    clock.now += 5
+    claimed = store.claim_due()
+    assert {m.stream_key for m in claimed} == {"old", "new"}
+    store.delivered(claimed)
+    assert store.pending() == 0
+
+    disk.full = False
+    store._disk_retry_at = 0
+    assert store.report_problem("later", "down", 3600, MAIL) and store.problem == ""
+    after = AlertStore(path, clock)     # a restart knows what happened meanwhile
+    assert after.pending() == 1 and not after.report_problem("new", "down", 3600, MAIL)

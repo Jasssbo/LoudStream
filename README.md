@@ -22,7 +22,7 @@ It shows waveform, spectrum, short-term loudness and stereo correlation for each
 
 ## Alerts
 
-> **LoudStream must stay open to send alerts.** It cannot warn you if the program, the PC or its whole internet connection stops. While only the connection is down, emails wait and are sent when it returns.
+> **LoudStream must stay open to send alerts.** It cannot warn you if the program or the PC stops. If the PC loses its internet connection, you are told when it returns.
 
 | Situation | What you receive |
 | :--- | :--- |
@@ -32,10 +32,13 @@ It shows waveform, spectrum, short-term loudness and stereo correlation for each
 | Still down after the repeat time (default 60 min) | A reminder |
 | Short glitches | Nothing; they are written to the log |
 
-A problem is: disconnected, connected without audio data for 10 s, or below the silence threshold (default -40 LUFS) for 5 s. Normal speech pauses do not count. The 30 seconds are counted from the start of the problem and can be changed in Options.
+A problem is: disconnected, connected without audio data for 10 s, or below the silence threshold (default -40 LUFS) for 10 s. Shorter pauses and single clicks do not count. The 30 seconds are counted from the start of the problem and can be changed in Options.
 
 - Emails are stored on disk until the mail server accepts them, retried for up to 24 hours, and survive a restart.
-- Streams that fail together share one email.
+- Streams that fail together share one email if they have the same recipients.
+- If neither the streams nor the mail server can be reached, the monitoring PC is offline. The stations are not blamed: the global recipients get one email when the connection is back.
+- An outage shorter than the limit is not reported, even if it ended between two connection attempts.
+- With a full disk, alerts continue from memory and the window shows a warning.
 - Several LoudStream instances on the same user account do not send the same alert twice.
 - If emails cannot be delivered, the window says so in red.
 

@@ -1,0 +1,135 @@
+"""Failures found by attacking the program from outside, with real audio and real servers.
+
+These use only the public interface: worker + alert rules, or the notifier.
+"""
+
+import asyncio
+import time
+
+from fakes import encode, wait_for
+
+from loudstream_core import notifier
+from loudstream_core.alerts import Problem, StreamAlertState
+from loudstream_core.settings import Settings
+from loudstream_core.store import AlertStore, NewMail
+from loudstream_core.stream_worker import StreamWorker
+
+
+def observe(url, seconds):
+    """Watch a stream like the monitor does. Returns the problems seen after the first audio."""
+    worker, seen = StreamWorker(url, Settings()), set()
+    rules = StreamAlertState(time.monotonic())
+    worker.start()
+    try:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            now, reading = time.monotonic(), worker.reading()
+            rules.update(reading, now)
+            if reading.last_audio is not None and rules.down_for(now):
+                seen.add(rules.problem)
+            time.sleep(0.25)
+    finally:
+        worker.stop()
+    return seen
+
+
+def test_hls_with_a_quiet_moment_at_each_segment_end_is_not_silent(serve):
+    """Audio arrives in bursts. The last moment of a burst used to stand for all of it."""
+    length, began = 6, time.monotonic()
+    segments = [encode("aac", "mpegts", length - 0.6, 0.6, i * length) for i in range(7)]
+
+    def answer(request):
+        if request.path.endswith(".m3u8"):
+            last = min(len(segments) - 1, 2 + int((time.monotonic() - began) / length))
+            lines = ["#EXTM3U", "#EXT-X-VERSION:3", f"#EXT-X-TARGETDURATION:{length}",
+                     f"#EXT-X-MEDIA-SEQUENCE:{last - 2}"]
+            for i in range(last - 2, last + 1):
+                lines += [f"#EXTINF:{length}.0,", f"{i}.ts"]
+            kind, body = "application/vnd.apple.mpegurl", ("\n".join(lines) + "\n").encode()
+        else:
+            kind, body = "video/mp2t", segments[int(request.path[1:-3])]
+        request.send_response(200)
+        request.send_header("Content-Type", kind)
+        request.send_header("Content-Length", str(len(body)))
+        request.end_headers()
+        request.wfile.write(body)
+
+    assert observe(serve(answer) + "/live.m3u8", 20) == set()
+
+
+def test_encoder_replaced_by_another_codec_reconnects(serve):
+    """Undecodable data kept arriving, so the worker stayed on a dead connection for ever."""
+    mp3, aac = encode("libmp3lame", "mp3", 3), encode("aac", "adts", 3)
+    connections = []
+
+    def answer(request):
+        connections.append(1)
+        first, began = len(connections) == 1, time.monotonic()
+        request.send_response(200)
+        request.end_headers()
+        while True:
+            data = mp3 if first and time.monotonic() - began < 3 else aac
+            for i in range(0, len(data), len(data) // 30):
+                request.wfile.write(data[i:i + len(data) // 30])
+                time.sleep(0.09)
+
+    worker = StreamWorker(serve(answer), Settings())
+    worker.start()
+    try:
+        assert wait_for(lambda: worker.reading().connected)
+        assert wait_for(lambda: len(connections) > 1, 25)
+        assert wait_for(lambda: worker.reading().connected and worker.error == "")
+    finally:
+        worker.stop()
+
+
+def test_slow_confirmation_does_not_repeat_the_email(server, tmp_path, clock, monkeypatch):
+    """The server took the message but answered after the timeout: 16 copies in an hour."""
+    box, cfg = server
+    plain = type(box).handle_DATA
+
+    async def slow(self, *args):
+        reply = await plain(self, *args)
+        await asyncio.sleep(1.2)
+        return reply
+    monkeypatch.setattr(type(box), "handle_DATA", slow)
+    monkeypatch.setattr(notifier, "SMTP_TIMEOUT_SEC", 0.5)
+    store = AlertStore(tmp_path / "a.db", clock)
+    mails = notifier.Notifier(store, cfg)
+    store.report_problem("k", "down", 3600, NewMail("Radio", "a@x.it", "DOWN", "b"))
+    for _ in range(4):
+        clock.now += 400
+        mails.process_once()
+    assert len(box.messages) == 1 and store.pending() == 0
+
+
+def test_rejected_message_does_not_hammer_the_mail_server(server, tmp_path, clock, monkeypatch):
+    """A final rejection used to be repeated 292 times a day."""
+    box, cfg = server
+    attempts = []
+
+    async def spam(self, srv, session, envelope):
+        attempts.append(clock.now)
+        return "554 5.7.1 Message rejected"
+    monkeypatch.setattr(type(box), "handle_DATA", spam)
+    store = AlertStore(tmp_path / "a.db", clock)
+    mails = notifier.Notifier(store, cfg)
+    store.report_problem("k", "down", 3600, NewMail("Radio", "a@x.it", "DOWN", "b"))
+    for _ in range(24 * 12):
+        clock.now += 300
+        mails.process_once()
+    assert 5 < len(attempts) < 30
+    assert "rejected" in mails.health.error or not store.pending()
+
+
+def test_silent_from_the_start_is_still_silence(serve):
+    quiet = encode("libmp3lame", "mp3", 0, 3)
+
+    def answer(request):
+        request.send_response(200)
+        request.end_headers()
+        while True:
+            for i in range(0, len(quiet), len(quiet) // 30):
+                request.wfile.write(quiet[i:i + len(quiet) // 30])
+                time.sleep(0.095)
+    assert Problem.SILENCE in observe(serve(answer), 16)

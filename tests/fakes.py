@@ -9,6 +9,7 @@ import time
 import wave
 from email import policy
 
+import av
 import numpy as np
 import pytest
 from aiosmtpd.controller import Controller
@@ -124,3 +125,48 @@ def station():
     s = Station()
     yield s
     s.close()
+
+
+RATE = 44100
+
+
+def encode(codec, container, loud, quiet=0.0, start=0):
+    """A real encoded file: ``loud`` seconds of tone, then ``quiet`` seconds of digital silence."""
+    count = int((loud + quiet) * RATE)
+    x = (0.1 * np.sin(2 * np.pi * 1000 * np.arange(count) / RATE)).astype(np.float32)
+    x[int(loud * RATE):] = 0
+    frame = av.AudioFrame.from_ndarray(np.stack([x, x]), format="fltp", layout="stereo")
+    frame.sample_rate, frame.pts = RATE, int(start * RATE)
+    buffer = io.BytesIO()
+    with av.open(buffer, "w", format=container) as out:
+        stream = out.add_stream(codec, rate=RATE)
+        stream.layout = "stereo"
+        for packet in (*stream.encode(frame), *stream.encode(None)):
+            out.mux(packet)
+    return buffer.getvalue()
+
+
+@pytest.fixture
+def serve():
+    """Start an HTTP server from a function that answers one GET request."""
+    servers = []
+
+    def start(answer):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                try:
+                    answer(self)
+                except OSError:
+                    pass  # the client went away
+
+            def log_message(self, *args): pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        servers.append(server)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return f"http://127.0.0.1:{server.server_port}"
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()

@@ -10,7 +10,10 @@ description: Email alert delivery, retries, outbox, SMTP settings and password s
 ## Guarantees to keep
 - **Not lost**: mail stays in SQLite until accepted. Retry 15 s to 5 min, 15 min after a rejected login, dropped after 24 h with a log entry.
 - **Not repeated**: `incidents` is shared by all instances and survives restarts. Read the time *inside* the transaction; reading it before waiting for the lock caused duplicates.
-- **At least once**: a crash between acceptance and `delivered()` can repeat one email. That is preferred to losing it.
+- **At least once**: a crash between acceptance and `delivered()` can repeat one email. That is preferred to losing it. Repeats keep the same `Message-ID`.
+- **Patient**: wait `CONFIRMATION_TIMEOUT_SEC` after handing over the message. Giving up after 15 s sent 16 copies in an hour. The lease in `claim_due` must stay longer.
+- **Restrained**: final rejections (5xx) and unknown outcomes are retried slowly (`retry_delay`), or the provider may block the account.
+- **Works without a disk**: `AlertStore` continues in memory and tries the disk again every minute.
 - **In order**: everything waiting for the same recipients is sent as one email, oldest first.
 - An error during `QUIT` is not a failure: the message was already accepted.
 
