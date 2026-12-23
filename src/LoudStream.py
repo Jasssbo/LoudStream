@@ -739,7 +739,7 @@ class MainWindow(QMainWindow):
             try:
                 card.refresh_display()
             except Exception:
-                log.exception("Could not refresh the card of '%s'", card.url)
+                log.exception("Could not refresh card %d", card.index + 1)
 
     def _show_mail_status(self):
         health = self._monitor.health

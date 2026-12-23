@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
 from loudstream_core.alerts import Problem, State
 from loudstream_core.monitor import Monitor, fill_template
 from loudstream_core.presets import PresetStream
+from loudstream_core.privacy import hide_login
 from loudstream_core.settings import Settings
 from loudstream_core.standards import MeteringStandard
 from loudstream_core.stream_worker import WAVEFORM_HISTORY, DisplayData
@@ -60,6 +61,7 @@ class StreamCard(QFrame):
         self._monitor = monitor
         self.apply_settings(settings, standard)
         self.url = stream.url
+        self._address = hide_login(stream.url)   # for display
         self.index = index
         self._custom_name = stream.name.strip()  # from the user or the CSV
         self._email = stream.email
@@ -122,7 +124,7 @@ class StreamCard(QFrame):
         default_name = self._custom_name or self._short_url()
         self._name_edit = QLineEdit(default_name)
         self._name_edit.setPlaceholderText("Stream…")
-        self._name_edit.setToolTip(self.url)
+        self._name_edit.setToolTip(self._address)
         self._name_edit.setFixedHeight(22)  # Compact header
         self._name_edit.setStyleSheet(self._name_style(TEXT))
         self._name_edit.editingFinished.connect(self._on_name_changed)
@@ -324,7 +326,7 @@ class StreamCard(QFrame):
 
     # ── Helpers ───────────────────────────────────────────────────────────────
     def _short_url(self, max_len: int = 42) -> str:
-        return self.url if len(self.url) <= max_len else self.url[:max_len - 1] + "…"
+        return self._address if len(self._address) <= max_len else self._address[:max_len - 1] + "…"
 
     @staticmethod
     def _listen_btn_style(active: bool) -> str:
@@ -386,8 +388,9 @@ class StreamCard(QFrame):
             return
         stream_name = self._custom_name or self._short_url()
         # Use configurable email template with safe placeholder substitution
-        subject = fill_template(self._settings.email_subject, stream_name=stream_name, stream_url=self.url)
-        body = fill_template(self._settings.email_body, stream_name=stream_name, stream_url=self.url)
+        values = {"stream_name": stream_name, "stream_url": self._address}
+        subject = fill_template(self._settings.email_subject, **values)
+        body = fill_template(self._settings.email_body, **values)
         mailto_url = (f"mailto:{self._email}?subject={urllib.parse.quote(subject)}"
                       f"&body={urllib.parse.quote(body)}")
         try:
@@ -421,7 +424,7 @@ class StreamCard(QFrame):
 
     def _set_error(self, in_error: bool, message: str):
         """Mark the name in red, unless the user is editing it."""
-        self._name_edit.setToolTip(f"{self.url}\n⚠ {message}" if in_error else self.url)
+        self._name_edit.setToolTip(f"{self._address}\n⚠ {message}" if in_error else self._address)
         if in_error != self._in_error and not self._name_edit.hasFocus():
             self._in_error = in_error
             self._name_edit.setStyleSheet(self._name_style(RED if in_error else TEXT))

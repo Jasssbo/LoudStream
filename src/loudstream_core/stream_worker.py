@@ -17,6 +17,7 @@ from av.audio.resampler import AudioResampler
 
 from .alerts import Reading
 from .analyzer import FLOOR_LUFS, AudioAnalyzer
+from .privacy import hide_login
 from .retry_policy import USER_AGENT, RetryPolicy
 from .settings import Settings
 
@@ -163,7 +164,7 @@ class StreamWorker:
                 self._receive()
                 message = "The server ended the stream"
             except Exception as exc:
-                error, message = exc, str(exc) or type(exc).__name__
+                error, message = exc, hide_login(str(exc)) or type(exc).__name__
             if self._stop.is_set():
                 break
             now = self._clock()

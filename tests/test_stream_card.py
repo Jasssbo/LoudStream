@@ -89,6 +89,18 @@ def test_warning_sign_never_becomes_part_of_the_name(card):
     assert card.stream.name == card._monitor.renamed == "Radio One"
 
 
+def test_password_in_the_address_is_not_shown():
+    app = QApplication.instance() or QApplication([])
+    url = "http://me:hunter2@x.test/radio"
+    card = StreamCard(FakeMonitor(), PresetStream("", url, ""), 0, Settings(), MeteringStandard("R128", -23))
+    show(card, State.DOWN, Problem.DISCONNECTED, 40, error="refused")
+    assert "x.test/radio" in card._name_edit.text()
+    assert "hunter2" not in card._name_edit.text() + card._name_edit.toolTip()
+    card._on_name_changed()
+    assert card.stream.name == "" and card.stream.url == url    # still saved and used
+    assert app
+
+
 def test_removed_stream_is_ignored(card):
     card._monitor.shown = None
     card.refresh_display()

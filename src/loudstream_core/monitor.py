@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from .alerts import EventKind, Problem, State, StreamAlertState
 from .connectivity import ConnectionCheck
 from .notifier import MailHealth, Notifier, SmtpConfig, split_recipients
+from .privacy import hide_login
 from .settings import Settings
 from .store import AlertStore, NewMail, stream_key
 from .stream_worker import DisplayData, Levels, StreamWorker
@@ -273,12 +274,13 @@ class Monitor:
 
     def _mail(self, stream: _Stream, recipients: str, subject: str, body: str,
               problem: Problem | None, lasted: float) -> NewMail:
-        name = stream.name or stream.url
+        address = hide_login(stream.url)
+        name = stream.name or address
         reason = problem.value if problem else ""
         if problem is Problem.DISCONNECTED and stream.worker.error:
             reason += f" ({stream.worker.error})"
         values = {
-            "stream_name": name, "stream_url": stream.url, "down_duration": format_duration(lasted),
+            "stream_name": name, "stream_url": address, "down_duration": format_duration(lasted),
             "reason": reason, "time": _timestamp(self._wall()),
         }
         return NewMail(name, recipients, fill_template(subject, **values), fill_template(body, **values))

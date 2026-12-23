@@ -161,3 +161,19 @@ def test_pause_requested_by_the_server_is_kept(serve):
     assert requests[1][0] - requests[0][0] < 1
     assert requests[2][0] - requests[1][0] >= 6
     assert {agent for _, agent in requests} == {USER_AGENT}
+
+
+def test_password_in_the_address_stays_out_of_logs_and_messages(serve, caplog):
+    def answer(request):
+        request.send_response(404)
+        request.send_header("Content-Length", "0")
+        request.end_headers()
+
+    worker = StreamWorker(serve(answer).replace("://", "://me:hunter2@") + "/live", Settings())
+    worker.start()
+    try:
+        assert wait_for(lambda: worker.error)
+    finally:
+        worker.stop()
+    assert "404" in worker.error and "/live" in worker.error
+    assert "hunter2" not in worker.error + caplog.text

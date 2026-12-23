@@ -224,6 +224,15 @@ def test_removed_stream_sends_nothing(rig):
     assert rig.sent == [] and rig.monitor.snapshot(sid) is None
 
 
+def test_password_in_the_address_is_not_mailed(rig):
+    rig.monitor.add("http://me:hunter2@a.it/live")     # without a name the address is shown
+    rig.run(60)
+    rig.workers["http://me:hunter2@a.it/live"].error = "404: http://a.it/live"
+    rig.run(40, up=False).run(40)
+    text = str(rig.sent)
+    assert len(rig.sent) == 2 and "http://a.it/live" in text and "hunter2" not in text
+
+
 def test_templates_and_durations():
     assert fill_template("{stream_name} {x} {", stream_name="A") == "A {x} {"
     assert [format_duration(s) for s in (5, 65, 3661)] == ["5s", "1m 05s", "1h 01m 01s"]
