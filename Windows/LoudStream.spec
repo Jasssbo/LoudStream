@@ -33,6 +33,12 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 
+# The watchdog shares the libraries of the main program, but loads neither Qt nor FFmpeg
+w = Analysis(
+    [os.path.join(project_root, 'src', 'LoudStreamWatchdog.py')],
+    pathex=[os.path.join(project_root, 'src')],
+)
+
 exe = EXE(
     pyz,
     a.scripts,
@@ -51,10 +57,23 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
 )
+watchdog_exe = EXE(
+    PYZ(w.pure),
+    w.scripts,
+    [],
+    exclude_binaries=True,
+    name='LoudStreamWatchdog',
+    icon=os.path.join(spec_dir, 'icons', 'LoudStream.ico'),
+    upx=False,
+    console=False,
+)
 coll = COLLECT(
     exe,
+    watchdog_exe,
     a.binaries,
     a.datas,
+    w.binaries,
+    w.datas,
     strip=False,
     upx=False,
     upx_exclude=[],

@@ -14,6 +14,8 @@
 #endif
 
 #define SourceFfmpeg SourcePath + "ffmpeg_bin"
+; The name is in src/loudstream_core/autostart.py
+#define RemoveTask "Get-ScheduledTask -TaskName LoudStream?watchdog* | Unregister-ScheduledTask -Confirm:$false"
 #define SourceIcons SourcePath + "icons"
 
 [Setup]
@@ -54,6 +56,10 @@ UninstallDisplaySize=150000000
 Name: "italian"; MessagesFile: "compiler:Languages\Italian.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[Messages]
+italian.FinishedLabel=Installazione di [name] completata.%n%nApri LoudStream adesso: il monitoraggio e il riavvio automatico ripartono solo quando viene aperto.
+english.FinishedLabel=[name] has been installed.%n%nOpen LoudStream now: monitoring and automatic restart begin only when it is opened.
+
 [CustomMessages]
 italian.CreateStartMenu=Crea collegamento nel Menu Start
 english.CreateStartMenu=Create Start Menu shortcut
@@ -64,6 +70,7 @@ Name: "startmenuicon"; Description: "{cm:CreateStartMenu}"; GroupDescription: "{
 
 [Files]
 Source: "{#SourceApp}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceApp}\LoudStreamWatchdog.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceApp}\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceFfmpeg}\ffplay.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourcePath}licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -88,11 +95,25 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
+; First, or it would start LoudStream again
+Filename: "powershell.exe"; Parameters: "-NoProfile -Command ""{#RemoveTask}"""; Flags: runhidden; RunOnceId: "RemoveTask"
+Filename: "taskkill"; Parameters: "/F /IM LoudStreamWatchdog.exe"; Flags: runhidden; RunOnceId: "KillWatchdog"
 Filename: "taskkill"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden nowait; RunOnceId: "KillApp"
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\logs"
 
 [Code]
+// The watchdog must not start LoudStream while its files are replaced.
+// LoudStream turns it on again when it is opened.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  Exec('powershell.exe', '-NoProfile -Command "{#RemoveTask}"', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM LoudStreamWatchdog.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Result := '';
+end;
+
 function InitializeSetup(): Boolean;
 begin
   Result := True;

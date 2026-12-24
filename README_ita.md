@@ -22,7 +22,17 @@ Mostra forma d'onda, spettro, loudness short-term e correlazione stereo di ogni 
 
 ## Allarmi
 
-> **LoudStream deve restare aperto per inviare gli allarmi.** Non può avvisare se si fermano il programma o il PC. Se il PC perde la connessione internet, vieni avvisato quando torna.
+> **LoudStream deve restare aperto per inviare gli allarmi.** Se il PC è spento o senza connessione, nessuno può essere avvisato finché non torna.
+
+### PC non presidiato (installer Windows)
+
+Attiva **Options → Keep LoudStream running**. Un secondo piccolo programma, `LoudStreamWatchdog.exe`, da quel momento
+
+- avvia LoudStream entro circa due minuti dal login, con gli ultimi stream aperti;
+- lo riavvia se è andato in crash o se per un minuto non controlla più gli stream;
+- comunica ai *destinatari globali* da quando a quando nulla è stato monitorato, oppure che LoudStream non si avvia. Se continua ad andare in crash, la terza email è l'ultima finché non ha funzionato per 15 minuti.
+
+Se chiudi LoudStream di persona, si chiude anche il guardiano, e restano chiusi entrambi finché non riapri LoudStream o non rifai il login. Dopo un aggiornamento apri LoudStream una volta: monitoraggio e guardiano ripartono solo allora. Per un PC che deve ripartire da solo dopo un blackout, attiva anche l'accesso automatico di Windows, preferibilmente con un utente senza diritti di amministratore. Non è coinvolto alcun servizio esterno.
 
 | Situazione | Cosa ricevi |
 | :--- | :--- |
@@ -94,6 +104,7 @@ LoudStream/
 ├── AGENTS.md, .agents/skills/    # guidance for AI coding agents
 ├── src/
 │   ├── LoudStream.py             # start here: main window
+│   ├── LoudStreamWatchdog.py     # starts LoudStream again if it stops
 │   ├── loudstream_gui/           # PyQt6 widgets
 │   ├── loudstream_core/          # monitoring core, no GUI
 │   ├── requirements.txt

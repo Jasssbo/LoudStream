@@ -37,17 +37,18 @@ import threading
 import time
 from pathlib import Path
 
-from loudstream_core import __version__
+from loudstream_core import __version__, autostart
+from loudstream_core.heartbeat import Heartbeat, login_session
 from loudstream_core.monitor import Monitor, smtp_config
 from loudstream_core.notifier import Notifier
 from loudstream_core.presets import MAX_STREAMS, PresetStream, is_valid_stream_url, load_preset, save_preset
-from loudstream_core.settings import Settings, SettingsStore, migrate_v11, user_data_dir
+from loudstream_core.settings import SESSION_FILE, Settings, SettingsStore, migrate_v11, user_data_dir
 from loudstream_core.standards import MeteringStandard, load_standards, pick_standard
 from loudstream_core.store import AlertStore
 from loudstream_gui.audio_player import AudioPlayer, kill_all_ffplay
 from loudstream_gui.options import OptionsDialog
 from loudstream_gui.platform_windows import IS_WINDOWS, NOTIFY_FOR_THIS_SESSION, SessionNotificationFilter
-from loudstream_gui.runtime import BASE_DIR, bundled, find_binary
+from loudstream_gui.runtime import BACKGROUND, BASE_DIR, bundled, find_binary
 from loudstream_gui.stream_card import StreamCard
 from loudstream_gui.theme import ACCENT, ACCENT2, BG_CARD, BG_CARD2, BG_DARK, GRAY, GRAY2, GREEN, RED, TEXT, TEXT_DIM
 
@@ -56,7 +57,7 @@ log = logging.getLogger("loudstream")
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QGridLayout, QVBoxLayout,
     QHBoxLayout, QPushButton, QLabel, QFrame, QScrollArea, QInputDialog,
     QMessageBox, QTextEdit, QComboBox, QFileDialog)
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QPalette, QIcon
 
 
@@ -90,9 +91,10 @@ def _setup_logging(data_dir: Path):
 # ── Main window ───────────────────────────────────────────────────────
 class MainWindow(QMainWindow):
     MAX_STREAMS = MAX_STREAMS
+    _keep_running_failed = pyqtSignal(str)
 
     def __init__(self, monitor: Monitor, settings: Settings, settings_store: SettingsStore,
-                 data_dir: Path, preset_name: str | None = None):
+                 data_dir: Path, preset_name: str | None = None, heartbeat: Heartbeat | None = None):
         super().__init__()
         self.setWindowTitle("LoudStream")
         self.setMinimumSize(1100, 700)
@@ -107,6 +109,16 @@ class MainWindow(QMainWindow):
         self._preset_dir = data_dir / "presets"
         self._preset_dir.mkdir(parents=True, exist_ok=True)
         self._next_health_check = 0.0
+        self._heartbeat = heartbeat
+        self._session_file = data_dir / SESSION_FILE
+        self._remembered: list[PresetStream] = []
+        self._remembering = None
+        self._session_ending = False
+        QApplication.instance().commitDataRequest.connect(self._on_session_ending)
+        self._keep_running_failed.connect(
+            lambda text: QMessageBox.warning(self, "Keep LoudStream running", text))
+        if settings.keep_running and autostart.is_supported():
+            BACKGROUND.submit(self._apply_keep_running, True)   # an update of LoudStream removes the task
 
         self._build_ui()
         self._refresh_preset_list()
@@ -464,7 +476,9 @@ class MainWindow(QMainWindow):
         if replace and report.streams:
             self._close_all_streams()
         self._add_cards(report.streams)
-        self._preset_combo.setCurrentIndex(max(0, self._preset_combo.findText(path.stem)))
+        shown = self._preset_combo.findText(path.stem)
+        # The streams of the last session are no preset: "Save" must not overwrite another one with them
+        self._preset_combo.setCurrentIndex(shown if path == self._session_file else max(0, shown))
 
         problems = report.problems
         if not report.streams and not problems and not startup:
@@ -733,6 +747,7 @@ class MainWindow(QMainWindow):
         if now >= self._next_health_check:
             self._next_health_check = now + 1.0
             self._show_mail_status()
+            self._remember_session()
         if self.isMinimized():
             return  # monitoring runs in its own thread and is not affected
         for card in self._cards:
@@ -740,6 +755,40 @@ class MainWindow(QMainWindow):
                 card.refresh_display()
             except Exception:
                 log.exception("Could not refresh card %d", card.index + 1)
+
+    def _remember_session(self):
+        """Keep a list of the open streams, so that the watchdog can bring back the same ones."""
+        streams = [card.stream for card in self._cards]
+        busy = self._remembering and not self._remembering.done()
+        if streams and streams != self._remembered and not busy:
+            self._remembering = BACKGROUND.submit(self._save_session, streams)
+
+    def _save_session(self, streams: list[PresetStream]):
+        try:
+            save_preset(self._session_file, streams)
+            self._remembered = streams
+        except OSError as exc:
+            log.debug("Could not save the open streams: %s", exc)
+
+    def _apply_keep_running(self, wanted: bool):
+        """In the background: Windows may take a few seconds."""
+        watchdog = BASE_DIR / autostart.WATCHDOG_EXE
+        try:
+            if not wanted:
+                autostart.disable()
+            elif not autostart.is_enabled(watchdog):
+                autostart.enable(watchdog)
+        except Exception as exc:
+            log.error("Could not change the watchdog: %s", exc)
+            self._keep_running_failed.emit(f"Windows did not accept the change:\n{exc}")
+
+    def _on_session_ending(self, *_):
+        """Windows is shutting down: not a decision of the user, so LoudStream comes back after login."""
+        self._session_ending = True
+        QTimer.singleShot(60_000, self._on_session_kept)
+
+    def _on_session_kept(self):
+        self._session_ending = False    # another program prevented the shutdown
 
     def _show_mail_status(self):
         health = self._monitor.health
@@ -762,6 +811,8 @@ class MainWindow(QMainWindow):
     
     def _on_config_changed(self, settings: Settings):
         """The only place where settings change: everything that uses them is told here."""
+        if settings.keep_running != self._settings.keep_running and autostart.is_supported():
+            BACKGROUND.submit(self._apply_keep_running, settings.keep_running)
         self._settings = settings
         self._timer.setInterval(self._settings.refresh_ms)
         self._monitor.configure(settings)
@@ -801,6 +852,19 @@ class MainWindow(QMainWindow):
         self._refresh_all()
 
     def closeEvent(self, event):
+        if self._settings.keep_running and not self._session_ending:
+            answer = QMessageBox.question(
+                self, "Close LoudStream?",
+                "Monitoring and alert emails stop until you open LoudStream again or log in again.\n\n"
+                "Close it?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+        if self._heartbeat:
+            self._heartbeat.stop(closed_by_user=not self._session_ending)
+
         # ── Unregister Windows session notifications ─────────────────────────
         if IS_WINDOWS and self._wts_registered:
             try:
@@ -898,8 +962,10 @@ def main():
     app.setPalette(palette)
 
     monitor.start()
-    win = MainWindow(monitor, settings, settings_store, data_dir, preset_name=preset_arg)
+    heartbeat = Heartbeat(data_dir, lambda: monitor.is_running, login_session())
+    win = MainWindow(monitor, settings, settings_store, data_dir, preset_name=preset_arg, heartbeat=heartbeat)
     win.show()
+    heartbeat.start()
     sys.exit(app.exec())
 
 

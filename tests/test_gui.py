@@ -180,3 +180,35 @@ def test_error_in_a_slot_does_not_end_the_program(tmp_path):
                           capture_output=True, timeout=60)
     assert done.returncode == 7
     assert "ZeroDivisionError" in (tmp_path / "logs" / "loudstream.log").read_text()
+
+
+def test_open_streams_are_remembered_for_the_watchdog(app, make_window, tmp_path):
+    w = make_window()
+    w._url_input.setPlainText("http://127.0.0.1:1/a http://127.0.0.1:1/b")
+    w._add_streams()
+    file = tmp_path / "last_session.csv"
+    assert until(app, lambda: file.exists() and "/b" in file.read_text())
+    w._close_all_streams()
+    w._remember_session()       # an empty window is not worth restoring
+    again = make_window(preset=str(file))
+    assert [c.url for c in again._cards] == ["http://127.0.0.1:1/a", "http://127.0.0.1:1/b"]
+    assert again._selected_preset_path() is None        # "Save" asks for a name
+
+
+@pytest.mark.parametrize("answer, shutdown, closes, recorded", [
+    (QMessageBox.StandardButton.No, False, False, []),
+    (QMessageBox.StandardButton.Yes, False, True, [True]),
+    (None, True, True, [False]),        # Windows is shutting down: nobody is asked
+])
+def test_closing_a_watched_program(app, make_window, monkeypatch, answer, shutdown, closes, recorded):
+    calls = []
+
+    class Heart:
+        def stop(self, closed_by_user): calls.append(closed_by_user)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: answer)
+    w = make_window(Settings(keep_running=True))
+    w._heartbeat = Heart()
+    if shutdown:
+        w._on_session_ending()
+    assert w.close() == closes and calls == recorded
+    w._settings = Settings()

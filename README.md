@@ -22,7 +22,17 @@ It shows waveform, spectrum, short-term loudness and stereo correlation for each
 
 ## Alerts
 
-> **LoudStream must stay open to send alerts.** It cannot warn you if the program or the PC stops. If the PC loses its internet connection, you are told when it returns.
+> **LoudStream must stay open to send alerts.** If the PC is off or without a connection, nobody can be told until it returns.
+
+### Unattended PC (Windows installer)
+
+Turn on **Options → Keep LoudStream running**. A small second program, `LoudStreamWatchdog.exe`, then
+
+- starts LoudStream within about two minutes after login, with the streams that were open last;
+- starts it again if it has crashed or no longer checks the streams for a minute;
+- tells the *global recipients* from when to when nothing was monitored, or that LoudStream does not start. If it keeps crashing, the third email is the last until it has run for 15 minutes.
+
+If you close LoudStream yourself, the watchdog closes too, and both stay closed until you open LoudStream or log in again. After an update, open LoudStream once: monitoring and the watchdog start again only then. For a PC that must recover from a power cut alone, also turn on automatic login in Windows, preferably for a user without administrator rights. No external service is involved.
 
 | Situation | What you receive |
 | :--- | :--- |
@@ -94,6 +104,7 @@ LoudStream/
 ├── AGENTS.md, .agents/skills/    # guidance for AI coding agents
 ├── src/
 │   ├── LoudStream.py             # start here: main window
+│   ├── LoudStreamWatchdog.py     # starts LoudStream again if it stops
 │   ├── loudstream_gui/           # PyQt6 widgets
 │   ├── loudstream_core/          # monitoring core, no GUI
 │   ├── requirements.txt

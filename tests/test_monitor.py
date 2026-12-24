@@ -359,3 +359,10 @@ def test_core_never_imports_qt():
             "for m in pkgutil.iter_modules(c.__path__): importlib.import_module('loudstream_core.' + m.name)")
     subprocess.run([sys.executable, "-c", code], check=True, timeout=60,
                    cwd=Path(__file__).parents[1] / "src")
+
+
+def test_stuck_monitoring_is_noticed(rig):
+    rig.run(10)
+    assert rig.monitor.is_running
+    rig.monitor._clock.now += 30        # no round in this time
+    assert not rig.monitor.is_running

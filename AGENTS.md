@@ -28,6 +28,9 @@ Everything except the GUI is in `src/loudstream_core/`. Each module has one job 
 | `notifier` | build and deliver email, retries |
 | `connectivity` | is this PC offline, or the stations? |
 | `store` | incidents and outbox, shared between instances |
+| `heartbeat` | sign of life for the watchdog, which is another process |
+| `watchdog` | decide when LoudStream must be started again, and report it; pure logic |
+| `autostart` | the Windows task that keeps the watchdog running |
 | `store_queue` | writes to `store` in its own thread; monitor and window never wait for the disk |
 | `settings`, `secrets`, `presets` | user files |
 | `standards` | metering standards: good, borderline or bad values |
@@ -44,6 +47,7 @@ The GUI is being moved from `src/LoudStream.py` into `src/loudstream_gui/`. New 
 | `platform_windows` | child process cleanup, screen unlock |
 | `runtime` | bundled files, background pool |
 | `src/LoudStream.py` | main window, startup (still to be moved) |
+| `src/LoudStreamWatchdog.py` | the second program: starts and ends LoudStream. Loads neither Qt nor FFmpeg |
 
 ## Rules
 
@@ -57,6 +61,7 @@ The GUI is being moved from `src/LoudStream.py` into `src/loudstream_gui/`. New 
 7. Never log or print passwords. Tests never touch the real keyring or user folder (`tests/conftest.py`).
 8. A number or feature in the README needs a test or a source. Update `README_ita.md` as well.
 9. Code, comments and UI text are in English.
+10. No third-party services: only the streams, the user's mail server and the user's own machines.
 
 ## Commands
 

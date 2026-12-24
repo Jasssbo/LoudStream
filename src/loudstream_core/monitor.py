@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 from .alerts import EventKind, Problem, State, StreamAlertState
 from .connectivity import ConnectionCheck
-from .notifier import MailHealth, Notifier, SmtpConfig, split_recipients
+from .notifier import MailHealth, Notifier, smtp_config, split_recipients
 from .privacy import hide_login
 from .settings import Settings
 from .store import AlertStore, NewMail, stream_key
@@ -25,6 +25,7 @@ from .stream_worker import DisplayData, Levels, StreamWorker
 log = logging.getLogger(__name__)
 
 TICK_SEC = 0.25
+_STUCK_SEC = 20.0
 # After this PC was offline: longest wait until every stream has been tried again
 _RECONNECT_GRACE_SEC = 40.0
 # Loading a preset removes every stream and adds the new list. A stream that is back within this
@@ -50,11 +51,6 @@ class StreamSnapshot:
     ever_connected: bool
     levels: Levels
     error: str
-
-
-def smtp_config(s: Settings) -> SmtpConfig:
-    return SmtpConfig(s.smtp_enabled, s.smtp_host, s.smtp_port, s.smtp_security, s.smtp_user,
-                      s.smtp_from, s.password)
 
 
 def format_duration(seconds: float) -> str:
@@ -102,6 +98,7 @@ class Monitor:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._problem = ""
+        self._last_tick = clock()
         self._connection = connection or ConnectionCheck()
         self._held_back = False     # an alert was withheld because this PC is offline
 
@@ -194,6 +191,11 @@ class Monitor:
             return MailHealth(f"No valid recipient address for {len(lost)} stream(s)", mail.pending)
         return mail
 
+    @property
+    def is_running(self) -> bool:
+        """False if the streams are no longer being checked, whatever the reason."""
+        return self._clock() - self._last_tick < _STUCK_SEC
+
     # ── loop ─────────────────────────────────────────────────────────────────
     def _run(self) -> None:
         while not self._stop.wait(TICK_SEC):
@@ -218,6 +220,7 @@ class Monitor:
             problem = problem or f"Alert problem: {exc}"
         self._problem = problem
         self._forget_removed()
+        self._last_tick = self._clock()
         if not self._queue.started:     # without start(), e.g. in tests, there is no other thread
             self._queue.process()
 

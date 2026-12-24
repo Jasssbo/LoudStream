@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
+from .settings import Settings
 from .store import AlertStore, Mail
 
 log = logging.getLogger(__name__)
@@ -96,6 +97,11 @@ class Delivery:
 class MailHealth:
     error: str = ""             # empty while delivery works
     pending: int = 0
+
+
+def smtp_config(s: Settings) -> SmtpConfig:
+    return SmtpConfig(s.smtp_enabled, s.smtp_host, s.smtp_port, s.smtp_security, s.smtp_user,
+                      s.smtp_from, s.password)
 
 
 def one_line(text: str) -> str:

@@ -16,6 +16,8 @@ from .alerts import AlertPolicy
 
 log = logging.getLogger(__name__)
 
+SESSION_FILE = "last_session.csv"     # the open streams, for a restart by the watchdog
+
 SECURITY_MODES = ("ssl", "starttls", "none")
 _RANGES = {
     "probesize": (8000, 200000), "analyzeduration": (200000, 3000000), "refresh_ms": (20, 200),
@@ -43,6 +45,7 @@ class Settings:
     alert_confirm_seconds: int = 30
     alert_cooldown_mins: int = 60
     global_alert_email: str = ""
+    keep_running: bool = False      # the watchdog starts LoudStream after a login or a crash
 
     smtp_enabled: bool = False
     smtp_host: str = ""
