@@ -1,11 +1,12 @@
 import json
 import stat
 import sys
+from dataclasses import fields
 
 import pytest
 
-from loudstream_core import secrets
-from loudstream_core.settings import Settings, SettingsStore, migrate_v11
+from loudstream_core import secrets, settings
+from loudstream_core.settings import _V11_RECOVERY_BODY, VERSION, Settings, SettingsStore, migrate_v11
 
 
 @pytest.fixture
@@ -100,3 +101,57 @@ def test_migration_copies_once_and_leaves_the_old_files(tmp_path):
     (new / "presets" / "mine.csv").unlink()
     migrate_v11(new, [old])
     assert not (new / "presets" / "mine.csv").exists()
+
+
+# ── version of the file ──────────────────────────────────────────────────────
+def test_saved_file_has_a_version(path):
+    SettingsStore(path).save(Settings())
+    assert json.loads(path.read_text())["version"] == VERSION
+
+
+def test_changed_settings_need_a_new_version():
+    """If this fails: raise VERSION, unless it was already raised since the last release."""
+    assert (VERSION, len(fields(Settings))) == (2, 27)
+
+
+@pytest.mark.parametrize("version", [None, 1, "2", True, 0])
+def test_file_without_a_usable_version_is_read_as_an_old_one(path, version):
+    path.write_text(json.dumps({"version": version, "subject": "Mine", "smtp_host": "h"}))
+    store = SettingsStore(path)
+    s = store.load()
+    assert (s.email_subject, s.smtp_host, store.warnings) == ("Mine", "h", [])
+
+
+def test_current_file_is_not_converted_again(path):
+    """A text that equals the old default may be what the user wants now."""
+    SettingsStore(path).save(Settings(recovery_body=_V11_RECOVERY_BODY))
+    assert SettingsStore(path).load().recovery_body == _V11_RECOVERY_BODY
+
+
+def test_file_of_a_newer_version_is_used_and_kept(path):
+    newer = json.dumps({"version": VERSION + 1, "smtp_host": "h", "new_option": 5})
+    path.write_text(newer)
+    store = SettingsStore(path)
+    s = store.load()
+    assert s.smtp_host == "h" and "newer version" in store.warnings[0]
+    assert path.read_text() == newer        # reading changes nothing, the watchdog reads it too
+    store.save(s)
+    store.save(s)
+    [backup] = path.parent.glob("*.bak")
+    assert backup.read_text() == newer and backup.name in store.warnings[0]
+    assert SettingsStore(path).load() == s
+    if sys.platform != "win32":
+        assert stat.S_IMODE(backup.stat().st_mode) == 0o600
+
+
+def test_newer_file_is_not_replaced_if_it_cannot_be_kept(path, monkeypatch):
+    path.write_text(json.dumps({"version": VERSION + 1, "new_option": 5}))
+    store = SettingsStore(path)
+    s = store.load()
+    monkeypatch.setattr(settings, "write_atomic", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError):
+        store.save(s)
+    monkeypatch.undo()
+    assert "new_option" in path.read_text()
+    store.save(s)
+    assert len(list(path.parent.glob("*.bak"))) == 1

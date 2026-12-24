@@ -18,6 +18,11 @@ log = logging.getLogger(__name__)
 
 SESSION_FILE = "last_session.csv"     # the open streams, for a restart by the watchdog
 
+# Version of settings.json. Raise it in every release that adds, renames, removes or redefines a setting:
+# an older LoudStream then keeps a copy of the file before it drops what it does not know.
+# Older files are converted in SettingsStore.load; a new setting with a default needs no conversion.
+VERSION = 2     # 1: LoudStream 1.1, which wrote no version
+
 SECURITY_MODES = ("ssl", "starttls", "none")
 _RANGES = {
     "probesize": (8000, 200000), "analyzeduration": (200000, 3000000), "refresh_ms": (20, 200),
@@ -114,12 +119,18 @@ def _from_v11(data: dict) -> dict:
     return data
 
 
+def _version(data: dict) -> int:
+    version = data.get("version")
+    return version if type(version) is int and version > 0 else 1
+
+
 class SettingsStore:
     """Reads and writes ``settings.json``. ``warnings`` collects what the user must be told."""
 
     def __init__(self, path: Path):
         self.path = Path(path)
         self.warnings: list[str] = []
+        self._newer: tuple[Path, str] | None = None     # file of a newer LoudStream: where to keep it
         self._stored_pass = ""      # exactly as in the file
         self._revealed_pass = ""    # what it decrypted to
 
@@ -128,7 +139,8 @@ class SettingsStore:
         if not self.path.exists():
             return settings
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            text = self.path.read_text(encoding="utf-8")
+            data = json.loads(text)
             if not isinstance(data, dict):
                 raise ValueError("not a settings file")
         except OSError as exc:
@@ -140,7 +152,13 @@ class SettingsStore:
             self._warn(f"The settings file was damaged ({exc}) and has been kept as {backup.name}. "
                        "Defaults are in use: alert emails are OFF until you configure them again.")
             return settings
-        self._apply(settings, _from_v11(data))
+        version = _version(data)
+        if version > VERSION:
+            backup = self.path.with_name(f"{self.path.name}.v{version}.bak")
+            self._newer = backup, text
+            self._warn("The settings were saved by a newer version of LoudStream. Options unknown to this "
+                       f"version are ignored. If you save, the newer file is kept as {backup.name}.")
+        self._apply(settings, _from_v11(data) if version == 1 else data)
         return settings
 
     def _apply(self, settings: Settings, data: dict) -> None:
@@ -176,7 +194,10 @@ class SettingsStore:
 
     def save(self, settings: Settings) -> None:
         """Write atomically: after a crash the file is either the old or the new version."""
-        data = {f.name: getattr(settings, f.name) for f in fields(Settings)}
+        if self._newer:
+            write_atomic(*self._newer)
+            self._newer = None
+        data = {"version": VERSION} | {f.name: getattr(settings, f.name) for f in fields(Settings)}
         data["smtp_pass"] = self._protected(settings)
         write_atomic(self.path, json.dumps(data, indent=2, ensure_ascii=False))
         self._stored_pass, self._revealed_pass = data["smtp_pass"], settings.smtp_pass

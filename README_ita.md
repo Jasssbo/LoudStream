@@ -118,7 +118,7 @@ LoudStream/
 └── Windows/                      # PyInstaller spec, Inno Setup script, ffmpeg_bin/
 ```
 
-I dati utente (preset, impostazioni, allarmi non inviati, log) sono in `%LOCALAPPDATA%\LoudStream` su Windows e in `~/.config/LoudStream` su Linux. I dati della versione 1.1 vengono copiati lì una sola volta al primo avvio.
+I dati utente (preset, impostazioni, allarmi non inviati, log) sono in `%LOCALAPPDATA%\LoudStream` su Windows e in `~/.config/LoudStream` su Linux. I dati della versione 1.1 vengono copiati lì una sola volta al primo avvio. Se torni a una versione precedente, questa conserva il file delle impostazioni più recente come copia `.bak` prima di salvare il proprio (dalla 1.2 in poi).
 
 ---
 
