@@ -1,6 +1,8 @@
 import socket
 
-from loudstream_core.connectivity import ConnectionCheck, can_connect
+import pytest
+
+from loudstream_core.connectivity import LOCAL, ConnectionCheck, are_independent, probe
 
 WITNESS = ("mail.x.it", 465)
 
@@ -14,10 +16,11 @@ class Rig:
         self.probes.append(self.now)
         return self.online
 
-    def run(self, seconds, missing=True, witness=WITNESS):
+    def run(self, seconds, missing=True, witness=WITNESS, answered=None, independent=False):
         for _ in range(int(seconds * 4)):
             self.now += 0.25
-            if (since := self.check.update(missing, witness, self.now)) is not None:
+            if (since := self.check.update(
+                    missing, witness, self.now, answered, independent)) is not None:
                 self.ended.append((since, self.now))
         return self
 
@@ -65,5 +68,36 @@ def test_failing_or_hanging_probe_never_blames_this_pc():
 def test_real_probe():
     with socket.create_server(("127.0.0.1", 0)) as listening:
         port = listening.getsockname()[1]
-        assert can_connect("127.0.0.1", port)
-    assert not can_connect("127.0.0.1", port)
+        assert probe("127.0.0.1", port) == LOCAL
+    assert probe("127.0.0.1", port) is False
+
+
+def test_local_mail_server_does_not_prove_that_the_internet_works():
+    rig = Rig(online=LOCAL).run(20, independent=True)
+    assert rig.check.offline_since is not None and rig.check.mail_works
+    rig.run(600, independent=True)
+    assert rig.ended == []              # only a stream can show that the connection is back
+    rig.run(1, missing=False)
+    assert len(rig.ended) == 1
+
+
+def test_local_mail_server_and_streams_of_one_server_blame_the_station():
+    assert Rig(online=LOCAL).run(60, independent=False).check.offline_since is None
+
+
+@pytest.mark.parametrize("online", [False, LOCAL])
+def test_an_answer_of_a_station_proves_that_this_pc_is_online(online):
+    rig = Rig(online=online).run(60, independent=True, answered=3.0)     # e.g. "404 Not Found"
+    assert rig.check.offline_since is None
+    rig = Rig(online=online).run(1, missing=False).run(60, independent=True, answered=0.5)
+    assert rig.check.offline_since is not None      # that answer came before the outage
+
+
+@pytest.mark.parametrize("urls, expected", [
+    (["http://a.it/1", "http://b.it/1"], True),
+    (["http://a.it/1", "http://a.it/2"], False),            # one server
+    (["http://a.it/1", "http://192.168.1.5/1"], False),     # the local one would still work
+    (["http://a.it/1", "http://encoder/1"], False), (["http://a.it/1", "http://studio.local/1"], False),
+    (["http://1.2.3.4/1", "http://[2a00::1]/1"], True), ([], False)])
+def test_independent_streams(urls, expected):
+    assert are_independent(urls) == expected

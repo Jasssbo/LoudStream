@@ -101,6 +101,7 @@ class StreamWorker:
         self._stop = threading.Event()
         self._live_since: float | None = None   # first audio of the current connection
         self._thread: threading.Thread | None = None
+        self.answered_at: float | None = None   # last time the server refused: it can be reached
         self._due = math.inf        # when the thread shows itself again at the latest
         self._lock = threading.Lock()
         # Shared with other threads, guarded by _lock
@@ -150,6 +151,7 @@ class StreamWorker:
         with self._lock:
             new._last_audio, new._loud_total = self._last_audio, self._loud_total
             new._failed_at, new._version = self._failed_at, self._version
+            new.answered_at = self.answered_at
             new._dead_channel, new._dead_sec = self._dead_channel, self._dead_sec
         new._error = "The receiver failed inside LoudStream and was started again"
         return new
@@ -206,6 +208,8 @@ class StreamWorker:
             if self._stop.is_set():
                 break
             now = self._clock()
+            if isinstance(error, (av.HTTPClientError, av.HTTPServerError)):
+                self.answered_at = now
             with self._lock:
                 self._connected = False
                 self._error = message

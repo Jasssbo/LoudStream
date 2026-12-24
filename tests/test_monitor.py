@@ -9,7 +9,7 @@ import pytest
 from fakes import wait_for
 
 from loudstream_core.alerts import Problem, Reading, State
-from loudstream_core.connectivity import ConnectionCheck
+from loudstream_core.connectivity import LOCAL, ConnectionCheck
 from loudstream_core.monitor import Monitor, fill_template, format_duration, smtp_config
 from loudstream_core.notifier import Delivery, Notifier
 from loudstream_core.settings import Settings
@@ -27,7 +27,7 @@ class FakeWorker:
         self.url, self.settings, self.error = url, settings, ""
         self.connected, self.last_audio, self.loud, self.failed_at = False, None, 0.0, None
         self.failure, self.stopped, self.replaced = "", False, 0
-        self.dead, self.dead_sec = "", 0.0
+        self.dead, self.dead_sec, self.answered_at = "", 0.0, None
 
     def start(self, delay=0.0): pass
     def stop(self): self.stopped = True
@@ -525,3 +525,72 @@ def test_incident_of_a_channel_ends_with_the_stream(rig):
     rig.workers = {}
     rig.run(120)
     assert rig.store.open_incident_age(stream_key("http://a/1") + "/channel") is None
+
+
+# ── mail server in the local network ─────────────────────────────────────────
+def test_internet_outage_with_a_local_mail_server_blames_no_station(rig):
+    """Every station used to get its own alert, because the mail server could be reached."""
+    for host in "abc":
+        rig.monitor.add(f"http://{host}.it/1", host, f"tech@{host}.it")
+    rig.run(60)
+    rig.online = LOCAL
+    rig.run(300, up=False)
+    [(recipients, subject, body)] = rig.sent
+    assert recipients == ["ops@radio.it"] and "No stream can be received" in subject
+    assert "internet connection" in rig.monitor.health.error and "3 stream" in body
+    rig.run(120)
+    assert len(rig.sent) == 2 and "this PC was offline" in rig.subjects[1]
+    assert rig.monitor.health.error == ""
+
+
+def test_station_that_stays_down_after_the_outage_is_reported(rig):
+    for host in "ab":
+        rig.monitor.add(f"http://{host}.it/1", host, f"tech@{host}.it")
+    rig.run(60)
+    rig.online = LOCAL
+    rig.run(120, up=False)
+    dead = rig.workers.pop("http://b.it/1")
+    for _ in range(300):
+        dead.failed_at = rig.clock.now
+        rig.run(1)
+    assert [s.split(": ")[-1] for s in rig.subjects if "ALERT" in s and "DOWN" in s] == ["b"]
+
+
+def test_without_global_recipients_the_stations_are_told(tmp_path, clock):
+    """Holding alerts back is only safe if somebody else hears about the outage."""
+    rig = Rig(tmp_path / "c.db", clock, dataclasses.replace(SETTINGS, global_alert_email=""))
+    for host in "ab":
+        rig.monitor.add(f"http://{host}.it/1", host, f"tech@{host}.it")
+    rig.run(60)
+    rig.online = LOCAL
+    rig.run(60, up=False)
+    assert len(rig.sent) == 2
+
+
+def test_long_internet_outage_is_repeated_like_any_other(rig, tmp_path, clock):
+    for host in "ab":
+        rig.monitor.add(f"http://{host}.it/1", host)
+    rig.run(60)
+    rig.online = LOCAL
+    rig.run(3000, up=False)
+    assert len(rig.sent) == 1
+    rig.run(900, up=False)
+    assert len(rig.sent) == 2
+    after = Rig(tmp_path / "a.db", clock)       # LoudStream is restarted meanwhile
+    after.online = LOCAL
+    for host in "ab":
+        after.monitor.add(f"http://{host}.it/1", host)
+    after.run(120, up=False)
+    assert after.sent == []
+
+
+def test_stations_that_answer_are_blamed_although_all_are_down(rig):
+    for host in "ab":
+        rig.monitor.add(f"http://{host}.it/1", host)
+    rig.run(60)
+    rig.online = LOCAL
+    for _ in range(120):
+        for w in rig.workers.values():
+            w.answered_at = rig.clock.now       # "503 Service Unavailable"
+        rig.run(1, up=False)
+    assert rig.subjects == ["[LoudStream] 2 streams, 2 with problems: a, b"]     # same recipient, one email

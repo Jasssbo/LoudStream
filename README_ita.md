@@ -50,6 +50,7 @@ Se chiudi LoudStream di persona, si chiude anche il guardiano, e restano chiusi 
 - Le email restano su disco finché il server di posta non le accetta, vengono ritentate fino a 24 ore e sopravvivono a un riavvio.
 - Gli stream che cadono insieme condividono una sola email, se hanno gli stessi destinatari.
 - Se non sono raggiungibili né gli stream né il server di posta, è offline il PC di monitoraggio. Le radio non vengono incolpate: i destinatari globali ricevono una sola email quando la connessione torna.
+- Se il server di posta è nella rete locale, risponde anche senza internet. In quel caso vale lo stesso se spariscono insieme, senza alcuna risposta, stream di almeno due server esterni. I destinatari globali vengono avvisati subito, e le radio ancora ferme dopo il ritorno ricevono il loro avviso. Senza destinatari globali viene avvisata direttamente ogni radio.
 - Un'interruzione più breve del limite non viene segnalata, anche se è finita tra due tentativi di connessione.
 - I server vengono trattati con riguardo. Uno stream rifiutato (accesso errato, non trovato) viene ritentato spesso all'inizio, poi al massimo ogni 5 minuti; una richiesta `Retry-After` viene rispettata fino a 5 minuti. Uno stream corretto può quindi essere notato dopo 5 minuti.
 - LoudStream si identifica come `LoudStream/<versione>`, così una radio può escluderlo dai dati di ascolto. Ogni stream usa una connessione da ascoltatore e tutto il suo bitrate.

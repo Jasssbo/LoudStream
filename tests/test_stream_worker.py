@@ -277,3 +277,16 @@ def test_time_of_a_silent_channel_is_measured():
     assert worker.reading().dead_sec == pytest.approx(20, abs=1)
     assert worker.replacement().reading().dead_sec == worker.reading().dead_sec
     assert play(3, tone, tone) == ("", 0)
+
+
+def test_an_answer_of_the_server_is_told_from_a_dead_connection(serve):
+    def busy(request):
+        request.send_error(503)
+    for url, answers in ((serve(busy), True), ("http://127.0.0.1:1/", False)):
+        worker = StreamWorker(url, Settings())
+        worker.start()
+        try:
+            assert wait_for(lambda worker=worker: worker.error)
+            assert (worker.answered_at is not None) == answers
+        finally:
+            worker.stop()

@@ -50,6 +50,7 @@ A problem is: disconnected, connected without audio data for 10 s, or below the 
 - Emails are stored on disk until the mail server accepts them, retried for up to 24 hours, and survive a restart.
 - Streams that fail together share one email if they have the same recipients.
 - If neither the streams nor the mail server can be reached, the monitoring PC is offline. The stations are not blamed: the global recipients get one email when the connection is back.
+- If the mail server is in the local network, it also answers without internet. Then streams of at least two outside servers that disappear together, without any answer, mean the same. The global recipients are told at once, and stations still down afterwards get their own alert. Without global recipients every station is told directly.
 - An outage shorter than the limit is not reported, even if it ended between two connection attempts.
 - Servers are treated with care. A refused stream (wrong login, not found) is retried quickly at first, then at most every 5 minutes; a `Retry-After` request is followed for up to 5 minutes. So a corrected stream can take 5 minutes to be noticed.
 - LoudStream identifies itself as `LoudStream/<version>`, so a station can leave it out of its audience figures. Each stream uses one listener connection and its full bitrate.

@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from .alerts import ChannelAlert, EventKind, Problem, State, StreamAlertState
-from .connectivity import ConnectionCheck
+from .connectivity import ConnectionCheck, are_independent
 from .notifier import MailHealth, Notifier, smtp_config, split_recipients
 from .privacy import hide_secrets
 from .settings import Settings
@@ -41,6 +41,12 @@ _OFFLINE_BODY = ("LoudStream could reach neither the mail server nor any of its 
                  "From: {start}\nUntil: {end}\n\n"
                  "The streams were not monitored in this time. "
                  "A stream that is still down gets its own alert.\n")
+_NO_STREAM_SUBJECT = "[LoudStream ALERT] No stream can be received: check the internet connection"
+_NO_STREAM_BODY = ("None of the {count} stream(s) can be reached, and no server gives any answer.\n"
+                   "The internet connection of the monitoring PC is the most likely cause.\n\n"
+                   "Since: {start}\n\n"
+                   "The contacts of the stations are not told for now. When a stream is back, "
+                   "every station that is still down gets its own alert.\n")
 _TOGETHER_NOTE = ("\nNote: all {count} monitored streams, on {hosts} different servers, "
                   "have a problem right now.\nPlease check the connection of the monitoring PC as well.\n")
 _CHANNEL_SUBJECT = "[LoudStream WARNING] One channel is silent: {stream_name}"
@@ -120,6 +126,7 @@ class Monitor:
         self._last_tick = clock()
         self._connection = connection or ConnectionCheck()
         self._held_back = False     # an alert was withheld because this PC is offline
+        self._offline_mail_at: float | None = None
 
     # ── commands ─────────────────────────────────────────────────────────────
     def start(self) -> None:
@@ -201,6 +208,9 @@ class Monitor:
             return MailHealth("The alert storage does not answer. Restart LoudStream", mail.pending)
         if self._thread and not self.is_running:
             return MailHealth("Monitoring has stopped. Restart LoudStream", mail.pending)
+        if self._connection.offline_since is not None and self._connection.mail_works:
+            return MailHealth("No stream can be reached: the internet connection seems to be down",
+                              mail.pending)
         if self._connection.offline_since is not None:
             return MailHealth("This PC seems to be offline: no stream and no mail server can be reached",
                               mail.pending)
@@ -284,17 +294,37 @@ class Monitor:
         s, now = self._settings, self._clock()
         witness = (s.smtp_host, s.smtp_port) if s.smtp_enabled and s.smtp_host else None
         all_missing = bool(streams) and all(x.snapshot.problem in _NO_AUDIO for x in streams)
-        since = self._connection.update(all_missing, witness, now)
+        recipients = ", ".join(split_recipients(s.global_alert_email)[0])
+        answers = [x.worker.answered_at for x in streams if x.worker.answered_at is not None]
+        # Without global recipients nobody would hear of alerts that are held back
+        independent = bool(recipients) and are_independent(x.url for x in streams)
+        since = self._connection.update(all_missing, witness, now, max(answers, default=None), independent)
         if since is None:
+            self._report_no_stream(len(streams), recipients, now)
             return
         held, self._held_back = self._held_back, False
-        recipients = ", ".join(split_recipients(s.global_alert_email)[0])
+        told, self._offline_mail_at = self._offline_mail_at is not None, None
         if held and recipients and s.silence_alerts_enabled:
             end = self._wall()
             mail = NewMail("This PC", recipients, _OFFLINE_SUBJECT, fill_template(
                 _OFFLINE_BODY, count=str(len(streams)), start=_timestamp(end - (now - since)),
                 end=_timestamp(end)))
-            self._queue.put("this-pc", lambda: self._store.notify("this-pc", mail))
+            self._queue.put("this-pc", lambda: self._store.report_recovery("this-pc", mail) if told
+                            else self._store.notify("this-pc", mail))
+
+    def _report_no_stream(self, count: int, recipients: str, now: float) -> None:
+        """Offline, but the mail server is in the local network and can pass on the news."""
+        s, connection = self._settings, self._connection
+        repeat = s.alert_cooldown_mins * 60.0
+        if not (self._held_back and connection.offline_since is not None and connection.mail_works
+                and recipients and s.silence_alerts_enabled
+                and (self._offline_mail_at is None or now - self._offline_mail_at >= repeat)):
+            return
+        self._offline_mail_at, began = now, connection.offline_since
+        mail = NewMail("This PC", recipients, _NO_STREAM_SUBJECT, fill_template(
+            _NO_STREAM_BODY, count=str(count), start=_timestamp(self._wall() - (now - began))))
+        self._queue.put("this-pc", lambda: self._store.report_problem(
+            "this-pc", "offline", repeat, mail, self._clock() - began))
 
     def _failed_together(self) -> str:
         """A hint for the reader when every stream has a problem at the same time."""
