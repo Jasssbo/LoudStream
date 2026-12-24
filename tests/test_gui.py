@@ -85,7 +85,8 @@ def test_failing_mail_server_is_shown(app, make_window):
     w._url_input.setPlainText("http://127.0.0.1:1/offline")
     w._add_streams()
     assert until(app, lambda: "FAILING" in w._mail_status.text())
-    assert w._cards[0]._in_error
+    # Windows may take longer to refuse a connection than LoudStream to suspect this PC
+    assert until(app, lambda: w._cards[0]._in_error)
 
 
 def test_preset_problems_are_shown_at_startup(app, make_window, tmp_path):
