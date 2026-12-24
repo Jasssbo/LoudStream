@@ -224,6 +224,64 @@ def test_removed_stream_sends_nothing(rig):
     assert rig.sent == [] and rig.monitor.snapshot(sid) is None
 
 
+def reload(rig, sid):
+    """What loading a preset does: remove every stream, then add the new list."""
+    rig.monitor.remove(sid)
+    return rig.monitor.add("http://a/1", "A")
+
+
+def test_reloading_the_preset_during_an_outage_does_not_repeat_the_mail(rig):
+    sid = rig.monitor.add("http://a/1", "A")
+    rig.run(60).run(60, up=False)
+    for _ in range(3):
+        sid = reload(rig, sid)
+        rig.run(100, up=False)
+    assert len(rig.sent) == 1
+    rig.run(60)
+    assert len(rig.sent) == 2 and "RECOVERED" in rig.subjects[1]
+
+
+def test_stream_that_returns_while_the_preset_is_reloaded_is_reported_as_recovered(rig):
+    sid = rig.monitor.add("http://a/1", "A")
+    rig.run(60).run(60, up=False)
+    reload(rig, sid)
+    rig.run(60)
+    assert len(rig.sent) == 2 and "RECOVERED" in rig.subjects[1]
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_outage_of_a_stream_removed_for_good_is_forgotten(rig, tmp_path, clock, closed):
+    """Otherwise a new outage after adding it again would be taken for the old one."""
+    sid = rig.monitor.add("http://a/1", "A")
+    rig.run(60).run(60, up=False)
+    rig.monitor.remove(sid)
+    if closed:
+        rig.monitor.stop()
+        rig = Rig(tmp_path / "a.db", clock)
+    else:
+        rig.run(70)
+        rig.sent.clear()
+    rig.monitor.add("http://a/1", "A")
+    rig.run(40, up=False)
+    assert len(rig.sent) == 1 and "DOWN" in rig.subjects[0]
+
+
+def test_removed_outage_is_forgotten_once_the_storage_works_again(rig, monkeypatch):
+    sid = rig.monitor.add("http://a/1", "A")
+    rig.run(60).run(60, up=False)
+    key = rig.monitor._streams[sid].key
+
+    def locked(key):
+        raise OSError("database is locked")
+    with monkeypatch.context() as broken:
+        broken.setattr(rig.store, "forget", locked)
+        rig.monitor.remove(sid)
+        rig.run(70)
+    assert rig.store.open_incident_age(key) is not None
+    rig.run(70)
+    assert rig.store.open_incident_age(key) is None
+
+
 def test_password_in_the_address_is_not_mailed(rig):
     rig.monitor.add("http://me:hunter2@a.it/live")     # without a name the address is shown
     rig.run(60)

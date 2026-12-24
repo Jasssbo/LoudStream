@@ -25,6 +25,9 @@ log = logging.getLogger(__name__)
 TICK_SEC = 0.25
 # After this PC was offline: longest wait until every stream has been tried again
 _RECONNECT_GRACE_SEC = 40.0
+# Loading a preset removes every stream and adds the new list. A stream that is back within this
+# time is the same one, and people already know about its outage.
+_REMOVED_FOR_GOOD_SEC = 60.0
 _NO_AUDIO = (Problem.DISCONNECTED, Problem.STALLED)
 _OFFLINE_SUBJECT = "[LoudStream] Monitoring was interrupted: this PC was offline"
 _OFFLINE_BODY = ("LoudStream could reach neither the mail server nor any of its {count} stream(s).\n"
@@ -90,6 +93,7 @@ class Monitor:
         self._store, self._notifier = store, notifier
         self._clock, self._wall, self._new_worker = clock, wall_clock, worker_factory
         self._streams: dict[int, _Stream] = {}
+        self._removed: dict[str, float] = {}    # stream key -> when; its incident is still stored
         self._ids = itertools.count(1)
         self._lock = threading.RLock()
         self._stop = threading.Event()
@@ -109,6 +113,7 @@ class Monitor:
         self._stop.set()
         if self._thread:
             self._thread.join(3)
+        self._forget_removed(at_once=True)
         with self._lock:
             for stream in self._streams.values():
                 stream.worker.stop()
@@ -126,12 +131,28 @@ class Monitor:
     def remove(self, stream_id: int) -> None:
         with self._lock:
             stream = self._streams.pop(stream_id, None)
+            if stream:
+                self._removed[stream.key] = self._clock()
         if stream:
             stream.worker.stop()
+
+    def _forget_removed(self, at_once: bool = False) -> None:
+        """Close the incidents of streams that were removed and did not come back."""
+        now = self._clock()
+        with self._lock:
+            due = [k for k, at in self._removed.items() if at_once or now - at >= _REMOVED_FOR_GOOD_SEC]
+            used = {x.key for x in self._streams.values()}
+            for key in due:
+                del self._removed[key]
+        for key in due:
+            if key in used:
+                continue
             try:
-                self._store.forget(stream.key)
+                self._store.forget(key)
             except Exception:
                 log.exception("Could not clear the alert state of a removed stream")
+                with self._lock:
+                    self._removed.setdefault(key, now)      # try again later
 
     def rename(self, stream_id: int, name: str) -> None:
         with self._lock:
@@ -196,6 +217,7 @@ class Monitor:
             log.exception("Could not check the connection of this PC")
             problem = problem or f"Alert problem: {exc}"
         self._problem = problem
+        self._forget_removed()
 
     def _check_connection(self, streams: list[_Stream]) -> None:
         s, now = self._settings, self._clock()
