@@ -131,6 +131,16 @@ def test_program_that_keeps_crashing_does_not_flood_the_inbox(rig):
     assert len(rig.mails) == 4      # stable in between: a new incident
 
 
+def test_crash_right_after_a_start_does_not_wait_for_a_slow_start(rig):
+    """It had started, so the two minutes allowed for starting are no reason to wait."""
+    rig.running, rig.beat = False, None
+    rig.run(3)
+    assert rig.started == 1 and rig.dog._good
+    rig.running = False
+    rig.run(7)
+    assert rig.started == 2
+
+
 def test_slow_start_is_not_interrupted(rig):
     rig.run(20)
     rig.running = rig.starts = False

@@ -85,6 +85,8 @@ class Watchdog:
         self._quiet, self._good = 0, self._good + 1
         if self._good >= _STABLE_CHECKS:
             self._tries = 0
+        if self._tries < _LAST_REPORTED_TRY:
+            self._hold = 0      # it has started; only one that keeps crashing has to wait
         if self._down_since is not None:
             log.info("LoudStream is running again")
             if self._down_since and (self._told or self._tries <= _LAST_REPORTED_TRY):
