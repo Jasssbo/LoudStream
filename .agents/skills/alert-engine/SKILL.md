@@ -16,6 +16,8 @@ description: Rules for deciding when a stream is down, silent, unstable or recov
 | UNSTABLE, DOWN | up for `confirm_sec` | UP | recovered |
 | DOWN | `reminder_sec` passed | DOWN | reminder |
 
+`ChannelAlert` is separate: one side silent for 60 s while the other has sound is an incident with its own store key (`.../channel`), because the stream is not down. Only time with sound counts, for the problem and for the repair.
+
 ## What each reading means
 - **Bad**: disconnected at once; no audio for 10 s; silence for 10 s of playing time.
 - **Good**: `loud_total` grew, i.e. sound arrived since the last check.

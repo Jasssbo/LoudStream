@@ -258,3 +258,22 @@ def test_hanging_thread_is_noticed_but_not_a_long_pause(clock):
         worker.stop()
         worker.join(5)
     assert worker.failure == ""                 # ended on purpose
+
+
+def test_time_of_a_silent_channel_is_measured():
+    worker = StreamWorker("http://x", Settings())
+    tone = (3000 * np.sin(2 * np.pi * 1000 * np.arange(4800) / 48000)).astype(np.int16)
+    none = np.zeros_like(tone)
+
+    def play(seconds, left, right):
+        for _ in range(round(seconds * 10)):
+            worker.process(np.column_stack([left, right]))
+        reading = worker.reading()
+        return reading.dead_channel, round(reading.dead_sec)
+    assert play(5, tone, tone) == ("", 0)
+    assert play(20, tone, none)[0] == "right"
+    assert worker.reading().dead_sec == pytest.approx(20, abs=0.6)
+    assert play(5, none, none)[0] == "right"            # a pause proves nothing
+    assert worker.reading().dead_sec == pytest.approx(20, abs=1)
+    assert worker.replacement().reading().dead_sec == worker.reading().dead_sec
+    assert play(3, tone, tone) == ("", 0)

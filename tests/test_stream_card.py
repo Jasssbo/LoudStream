@@ -1,6 +1,7 @@
 """What a card shows for each snapshot, with a stand-in for the monitor."""
 
 import os
+from dataclasses import replace
 
 import pytest
 
@@ -104,3 +105,13 @@ def test_password_in_the_address_is_not_shown():
 def test_removed_stream_is_ignored(card):
     card._monitor.shown = None
     card.refresh_display()
+
+
+def test_silent_channel_is_marked(card):
+    show(card, State.UP)
+    card._monitor.shown = replace(card._monitor.shown, dead_channel="left")
+    card.refresh_display()
+    assert (card._corr_label.text(), card._last_border[0]) == ("⚠ NO LEFT", YELLOW)
+    assert card._lufs_label.text() == "LUFS -23.0"
+    show(card, State.UP)
+    assert card._corr_label.text().startswith("Φ") and card._last_border[0] == GRAY

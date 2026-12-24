@@ -40,10 +40,12 @@ If you close LoudStream yourself, the watchdog closes too, and both stay closed 
 | Stream keeps going up and down | One "unstable" email at the third drop |
 | Good audio for 30 s after either of these | One "recovered" email with the duration |
 | Still down after the repeat time (default 60 min) | A reminder |
+| One stereo channel silent for 60 s while the other has sound | One "channel silent" email, and one when both are back for 30 s |
 | Short glitches | Nothing; they are written to the log |
 
 A problem is: disconnected, connected without audio data for 10 s, or below the silence threshold (default -40 LUFS) for 10 s. Shorter pauses and single clicks do not count. The 30 seconds are counted from the start of the problem and can be changed in Options.
 
+- A channel counts as silent if it is at least 30 dB below the other one. Mono streams are not affected. If a station uses only one side on purpose, turn the check off in Options; it applies to all streams.
 - Emails are stored on disk until the mail server accepts them, retried for up to 24 hours, and survive a restart.
 - Streams that fail together share one email if they have the same recipients.
 - If neither the streams nor the mail server can be reached, the monitoring PC is offline. The stations are not blamed: the global recipients get one email when the connection is back.

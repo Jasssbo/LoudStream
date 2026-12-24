@@ -69,6 +69,7 @@ class StreamCard(QFrame):
         self._state = State.CHECKING
         self._problem: Problem | None = None
         self._in_error = False
+        self._dead_channel = ""
         self._listening = False
         self._last_border = None
         self._curves_shown = False
@@ -417,7 +418,7 @@ class StreamCard(QFrame):
     def _update_border(self):
         if self._state in (State.DOWN, State.UNSTABLE):
             self._set_border(RED, 2)
-        elif self._problem is not None:
+        elif self._problem is not None or self._dead_channel:
             self._set_border(YELLOW, 2)
         else:
             self._set_border(GREEN if self._listening else GRAY, 1)
@@ -448,7 +449,7 @@ class StreamCard(QFrame):
         snap = self._monitor.snapshot(self.stream_id)
         if snap is None:
             return
-        self._state, self._problem = snap.state, snap.problem
+        self._state, self._problem, self._dead_channel = snap.state, snap.problem, snap.dead_channel
         self._update_border()
         no_signal = snap.problem in (Problem.DISCONNECTED, Problem.STALLED)
         self._set_error(snap.problem is Problem.DISCONNECTED and bool(snap.error), snap.error)
@@ -475,7 +476,10 @@ class StreamCard(QFrame):
             lufs_color = ZONE_COLORS[self._standard.lufs_zone(lufs)]
             corr_color = ZONE_COLORS[self._standard.corr_zone(corr)]
             self._set_label(self._lufs_label, f"LUFS {lufs:+.1f}", lufs_color)
-            self._set_label(self._corr_label, f"Φ {corr:+.2f}", corr_color)
+            if snap.dead_channel:
+                self._set_label(self._corr_label, f"⚠ NO {snap.dead_channel.upper()}", YELLOW)
+            else:
+                self._set_label(self._corr_label, f"Φ {corr:+.2f}", corr_color)
             self._lufs_bar.setValue(int(max(0, min(100, (lufs + 60) / 54 * 100))))
             self._lufs_label.setToolTip(
                 "Unstable: this stream keeps going up and down" if snap.state is State.UNSTABLE else

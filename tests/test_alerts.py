@@ -2,7 +2,15 @@ import dataclasses
 
 import pytest
 
-from loudstream_core.alerts import AlertPolicy, EventKind, Problem, Reading, State, StreamAlertState
+from loudstream_core.alerts import (
+    AlertPolicy,
+    ChannelAlert,
+    EventKind,
+    Problem,
+    Reading,
+    State,
+    StreamAlertState,
+)
 
 TICK = 0.25
 
@@ -209,3 +217,34 @@ def test_each_incident_has_its_own_id():
     sim = Sim().offline(40).audio(40).offline(40).audio(40)
     ids = [e.incident_id for _, e in sim.events]
     assert ids[0] == ids[1] != ids[2] == ids[3]
+
+
+# ── one channel is silent ────────────────────────────────────────────────────
+class Stereo:
+    def __init__(self):
+        self.alert, self.sec, self.loud, self.seen = ChannelAlert(AlertPolicy()), 0.0, 0.0, []
+
+    def play(self, seconds, dead="", sound=True):
+        for _ in range(round(seconds / TICK)):
+            if sound:
+                self.loud += TICK
+                self.sec = self.sec + TICK if dead else 0.0
+            side = self.alert.update(Reading(True, 0.0, 0.0, self.loud, None, dead, self.sec))
+            if not self.seen or side != self.seen[-1]:
+                self.seen.append(side)
+        return self
+
+
+def test_silent_channel_is_confirmed_after_a_minute():
+    assert Stereo().play(40).play(59, "left").seen == [None, ""]
+    assert Stereo().play(40).play(61, "left").seen == [None, "", "left"]
+
+
+def test_channel_must_stay_back_before_it_counts_as_repaired():
+    s = Stereo().play(61, "right").play(20).play(5, "right").play(20)
+    assert s.seen == [None, "right"]
+    assert s.play(11).seen == [None, "right", ""]
+
+
+def test_silence_on_both_sides_says_nothing_about_the_channels():
+    assert Stereo().play(61, "right").play(300, sound=False).seen == [None, "right"]

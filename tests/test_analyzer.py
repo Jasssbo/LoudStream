@@ -96,3 +96,15 @@ def test_memory_stays_bounded():
     for _ in range(5000):
         a.process_chunk(np.zeros((4800, 2), np.float32))
     assert len(a._history) <= 31
+
+
+@pytest.mark.parametrize("left, right, expected", [
+    (0.1, 0.0, "right"), (0.0, 0.1, "left"),
+    (0.1, 0.002, "right"),      # 34 dB below: the noise of a broken cable
+    (0.1, 0.01, ""),            # 20 dB below: unusual, but there is a signal
+    (0.1, 0.1, ""), (0.0, 0.0, "")])
+def test_silent_channel(left, right, expected):
+    meter = AudioAnalyzer(48000)
+    tone = np.sin(2 * np.pi * 1000 * np.arange(48000) / 48000)
+    meter.process_chunk(np.column_stack([left * tone, right * tone]).astype(np.float32))
+    assert meter.silent_channel == expected

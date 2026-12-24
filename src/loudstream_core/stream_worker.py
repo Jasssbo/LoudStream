@@ -108,6 +108,7 @@ class StreamWorker:
         self._last_audio: float | None = None
         self._silent_sec = 0.0
         self._loud_total = 0.0
+        self._dead_channel, self._dead_sec = "", 0.0
         self._failed_at: float | None = None
         self._levels = Levels()
         self._error = ""
@@ -149,6 +150,7 @@ class StreamWorker:
         with self._lock:
             new._last_audio, new._loud_total = self._last_audio, self._loud_total
             new._failed_at, new._version = self._failed_at, self._version
+            new._dead_channel, new._dead_sec = self._dead_channel, self._dead_sec
         new._error = "The receiver failed inside LoudStream and was started again"
         return new
 
@@ -156,7 +158,7 @@ class StreamWorker:
     def reading(self) -> Reading:
         with self._lock:
             return Reading(self._connected, self._last_audio, self._silent_sec, self._loud_total,
-                           self._failed_at)
+                           self._failed_at, self._dead_channel, self._dead_sec)
 
     @property
     def levels(self) -> Levels:
@@ -288,7 +290,7 @@ class StreamWorker:
         self._wave = np.zeros((2, WAVEFORM_HISTORY), np.float32)
         self._spec = np.full((2, SPECTRUM_BINS), SPECTRUM_FLOOR_DB, np.float32)
         self._last_fft = -math.inf
-        self._loud_run = 0.0
+        self._loud_run = self._both_run = 0.0
         self._heard_at = 0.0        # when audio was last processed
         self._segmented = False
         with self._lock:
@@ -334,6 +336,20 @@ class StreamWorker:
             self._silent_sec = 0.0
         if not self._silent_sec:
             self._loud_total += duration
+        self._count_dead_channel(duration)
+
+    def _count_dead_channel(self, duration: float) -> None:
+        """Called only while there is sound: silence on both sides is not a missing channel."""
+        side = self.analyzer.silent_channel
+        if side:
+            self._both_run = 0.0
+            if side != self._dead_channel:
+                self._dead_channel, self._dead_sec = side, 0.0
+            self._dead_sec += duration
+            return
+        self._both_run += duration
+        if self._both_run >= _BLIP_SEC:     # a click on the dead side is no signal
+            self._dead_channel, self._dead_sec = "", 0.0
 
     def _update_correlation(self, audio: np.ndarray) -> None:
         left, right = audio[:, 0], audio[:, 1]

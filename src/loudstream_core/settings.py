@@ -44,6 +44,7 @@ class Settings:
     silence_threshold_lufs: float = -40.0
     alert_confirm_seconds: int = 30
     alert_cooldown_mins: int = 60
+    channel_alerts_enabled: bool = True     # one side of a stereo stream is silent
     global_alert_email: str = ""
     keep_running: bool = False      # the watchdog starts LoudStream after a login or a crash
 

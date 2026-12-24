@@ -13,7 +13,7 @@ import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from .alerts import EventKind, Problem, State, StreamAlertState
+from .alerts import ChannelAlert, EventKind, Problem, State, StreamAlertState
 from .connectivity import ConnectionCheck
 from .notifier import MailHealth, Notifier, smtp_config, split_recipients
 from .privacy import hide_login
@@ -43,6 +43,14 @@ _OFFLINE_BODY = ("LoudStream could reach neither the mail server nor any of its 
                  "A stream that is still down gets its own alert.\n")
 _TOGETHER_NOTE = ("\nNote: all {count} monitored streams, on {hosts} different servers, "
                   "have a problem right now.\nPlease check the connection of the monitoring PC as well.\n")
+_CHANNEL_SUBJECT = "[LoudStream WARNING] One channel is silent: {stream_name}"
+_CHANNEL_BODY = ("The {channel} channel of this stream carries no signal. The other one is still on air.\n\n"
+                 "Stream Name: {stream_name}\nStream URL: {stream_url}\n"
+                 "Silent for: {down_duration}\nTime: {time}\n")
+_CHANNEL_BACK_SUBJECT = "[LoudStream RECOVERY] Both channels are back: {stream_name}"
+_CHANNEL_BACK_BODY = ("Both channels of this stream carry a signal again.\n\n"
+                      "Stream Name: {stream_name}\nStream URL: {stream_url}\n"
+                      "Problem lasted: {down_duration}\nTime: {time}\n")
 _KIND_OF_STATE = {State.DOWN: "down", State.UNSTABLE: "unstable"}
 
 
@@ -54,6 +62,7 @@ class StreamSnapshot:
     ever_connected: bool
     levels: Levels
     error: str
+    dead_channel: str = ""      # "left" or "right" once it is confirmed
 
 
 def format_duration(seconds: float) -> str:
@@ -79,6 +88,10 @@ class _Stream:
     def __init__(self, url: str, name: str, email: str, worker: StreamWorker, alert: StreamAlertState):
         self.url, self.name, self.email = url, name, email
         self.key = stream_key(url)
+        self.channel_key = self.key + "/channel"
+        self.channel = ChannelAlert(alert.policy)
+        self.channel_known: str | None = None   # what the store was told
+        self.channel_mail_at = 0.0
         self.worker, self.alert = worker, alert
         self.reported: str | None = None    # problem kind already handed to the store
         self.first_settle = True
@@ -155,6 +168,7 @@ class Monitor:
         for key in due:
             if key not in used:
                 self._queue.put(key, lambda key=key: self._store.forget(key))
+                self._queue.put(key, lambda key=key: self._store.forget(key + "/channel"))
 
     def rename(self, stream_id: int, name: str) -> None:
         with self._lock:
@@ -295,17 +309,21 @@ class Monitor:
         now = self._clock()
         reading, alert = stream.worker.reading(), stream.alert
         events = alert.update(reading, now)
+        s = self._settings
+        dead_channel = stream.channel.update(reading)
+        if not s.channel_alerts_enabled:
+            dead_channel = ""
         down_for = alert.down_for(now)
         stream.snapshot = StreamSnapshot(
             alert.state, alert.problem if down_for else None, down_for,
-            reading.last_audio is not None, stream.worker.levels, stream.worker.error)
+            reading.last_audio is not None, stream.worker.levels, stream.worker.error,
+            dead_channel or "")
 
         for event in events:
             log.info("Stream '%s': %s (%s, %s)", stream.name, event.kind.value,
                      event.problem.value if event.problem else "-", format_duration(event.duration_sec))
         kinds = {e.kind: e for e in events}
 
-        s = self._settings
         recipients = self._recipients(stream)
         can_mail = s.silence_alerts_enabled and s.smtp_enabled and bool(recipients)
 
@@ -337,6 +355,30 @@ class Monitor:
                 self._close_incident, stream.key, mail_for, recovered.duration_sec if recovered else None))
             stream.reported = None
             stream.first_settle = False
+        if dead_channel is not None:
+            self._check_channel(stream, dead_channel, reading.dead_sec, recipients, can_mail)
+
+    def _check_channel(self, stream: _Stream, dead: str, dead_sec: float, recipients: str,
+                       can_mail: bool) -> None:
+        """A silent channel is an incident of its own: the stream itself is not down."""
+        s, now, key = self._settings, self._clock(), stream.channel_key
+        if dead:
+            repeat = s.alert_cooldown_mins * 60.0
+            if can_mail and (not stream.channel_known or now - stream.channel_mail_at >= repeat):
+                log.warning("Stream '%s': the %s channel is silent", stream.name, dead)
+                mail = self._mail(stream, recipients, _CHANNEL_SUBJECT,
+                                  _CHANNEL_BODY.replace("{channel}", dead), None, dead_sec)
+                began = now - dead_sec
+                self._queue.put(key, lambda: self._store.report_problem(
+                    key, "one-sided", repeat, mail, self._clock() - began))
+                stream.channel_known, stream.channel_mail_at = dead, now
+        elif stream.channel_known != "":
+            # Also once after the start: a report from before a restart is closed by the new process
+            mail_for = functools.partial(
+                self._mail, stream, recipients, _CHANNEL_BACK_SUBJECT, _CHANNEL_BACK_BODY, None,
+                at=self._wall()) if can_mail and s.channel_alerts_enabled else None
+            self._queue.put(key, functools.partial(self._close_incident, key, mail_for, None))
+            stream.channel_known = ""
 
     def _close_incident(self, key: str, mail_for: Callable[[float], NewMail] | None,
                         lasted: float | None) -> None:

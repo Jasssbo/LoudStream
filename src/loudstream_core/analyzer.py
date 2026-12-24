@@ -15,6 +15,8 @@ log = logging.getLogger(__name__)
 FLOOR_LUFS = -70.0
 SHORT_TERM_SEC = 3.0
 MOMENTARY_SEC = 0.4
+# One channel this many times (30 dB) weaker than the other carries noise or crosstalk, no programme
+_SILENT_CHANNEL_RATIO = 1000.0
 
 # IIR state decays forever on digital silence. Below ~1e-308 the CPU switches to subnormal
 # arithmetic and each chunk costs ~14x more, so state this small is flushed to zero.
@@ -85,6 +87,7 @@ class AudioAnalyzer:
         self._zi_hp = np.zeros((2, 2))
         self.short_term = FLOOR_LUFS
         self.momentary = FLOOR_LUFS
+        self.silent_channel = ""        # "left" or "right" if only the other one has a signal
 
     def process_chunk(self, stereo: np.ndarray) -> float:
         """Add ``(frames, 2)`` float samples in [-1, 1]; return the short-term loudness."""
@@ -124,11 +127,14 @@ class AudioAnalyzer:
         total = max(0.0, self._acc_sum_sq_l) + max(0.0, self._acc_sum_sq_r)
         self.short_term = _to_lufs(total / self._acc_total_frames)
 
-        energy, frames = 0.0, 0
+        energy_l, energy_r, frames = 0.0, 0.0, 0
         for left, right, count in reversed(self._history):
-            energy += left + right
+            energy_l += left
+            energy_r += right
             frames += count
             if frames >= self._frames_momentary:
                 break
-        self.momentary = _to_lufs(energy / frames)
+        self.momentary = _to_lufs((energy_l + energy_r) / frames)
+        self.silent_channel = ("left" if energy_r > energy_l * _SILENT_CHANNEL_RATIO else
+                               "right" if energy_l > energy_r * _SILENT_CHANNEL_RATIO else "")
         return self.short_term

@@ -43,6 +43,8 @@ class AlertPolicy:
     evidence_sec: float = 60.0         # wait at most this long for a failed connection attempt
     drops_for_unstable: int = 3
     monitor_gap_sec: float = 15.0      # the monitor itself was paused (e.g. PC asleep)
+    channel_sec: float = 60.0          # music can use one side only for a while
+    channel_back_sec: float = 30.0
 
 
 @dataclass(frozen=True)
@@ -57,6 +59,8 @@ class Reading:
     silent_sec: float = 0.0             # length of the silence at its end
     loud_total: float = 0.0             # all sound heard so far; grows while audio is good
     failed_at: float | None = None      # last failed connection or connection attempt
+    dead_channel: str = ""              # "left" or "right" while only the other one has sound
+    dead_sec: float = 0.0               # for how long, in playing time
 
 
 @dataclass(frozen=True)
@@ -182,3 +186,28 @@ class StreamAlertState:
             self._down_since = now
         if self._up_since is not None:
             self._up_since = now
+
+
+class ChannelAlert:
+    """Whether one side of a stereo stream is silent. Independent of :class:`StreamAlertState`:
+    there is still audio, so the stream is not down."""
+
+    def __init__(self, policy: AlertPolicy):
+        self.policy = policy
+        self.dead: str | None = None        # None: not known yet, "": both channels have sound
+        self._loud_total = 0.0
+        self._good_sec = 0.0
+
+    def update(self, r: Reading) -> str | None:
+        heard, self._loud_total = max(0.0, r.loud_total - self._loud_total), r.loud_total
+        if not heard:
+            return self.dead        # an outage or a pause proves nothing about the channels
+        if r.dead_sec:
+            self._good_sec = 0.0
+            if r.dead_sec >= self.policy.channel_sec:
+                self.dead = r.dead_channel
+        else:
+            self._good_sec += heard
+            if self._good_sec >= self.policy.channel_back_sec:
+                self.dead = ""
+        return self.dead

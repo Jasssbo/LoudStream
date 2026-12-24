@@ -40,10 +40,12 @@ Se chiudi LoudStream di persona, si chiude anche il guardiano, e restano chiusi 
 | Stream che va e viene | Un'email "unstable" alla terza caduta |
 | Audio regolare per 30 s dopo uno dei due casi | Un'email "recovered" con la durata |
 | Ancora fermo dopo il tempo di ripetizione (60 min) | Un promemoria |
+| Un canale stereo muto per 60 s mentre l'altro suona | Un'email "channel silent", e una quando entrambi sono tornati da 30 s |
 | Brevi interruzioni | Nulla; vengono scritte nel log |
 
 È un problema: stream disconnesso, connesso ma senza dati audio per 10 s, oppure sotto la soglia di silenzio (-40 LUFS) per 10 s. Le pause più brevi e i singoli click non contano. I 30 secondi partono dall'inizio del problema e si possono cambiare nelle opzioni.
 
+- Un canale è considerato muto se è almeno 30 dB sotto l'altro. Gli stream mono non sono interessati. Se una radio usa di proposito un solo canale, disattiva il controllo nelle opzioni; vale per tutti gli stream.
 - Le email restano su disco finché il server di posta non le accetta, vengono ritentate fino a 24 ore e sopravvivono a un riavvio.
 - Gli stream che cadono insieme condividono una sola email, se hanno gli stessi destinatari.
 - Se non sono raggiungibili né gli stream né il server di posta, è offline il PC di monitoraggio. Le radio non vengono incolpate: i destinatari globali ricevono una sola email quando la connessione torna.

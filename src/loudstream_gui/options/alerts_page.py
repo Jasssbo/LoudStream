@@ -28,6 +28,12 @@ class AlertsPage(QWidget):
         self._cooldown_mins_spin = add_number_row(
             layout, "Repeat while still down every (mins):", 5, 1440, int(settings.alert_cooldown_mins))
 
+        self._channel_chk = QCheckBox("Also report if one stereo channel is silent for a minute")
+        self._channel_chk.setChecked(settings.channel_alerts_enabled)
+        self._channel_chk.setStyleSheet(LABEL_STYLE)
+        self._channel_chk.setToolTip("Turn this off if a station uses only one channel on purpose")
+        layout.addWidget(self._channel_chk)
+
         self._keep_running_chk = QCheckBox("Keep LoudStream running (start after login and after a crash)")
         self._keep_running_chk.setChecked(settings.keep_running)
         self._keep_running_chk.setStyleSheet(LABEL_STYLE)
@@ -40,6 +46,7 @@ class AlertsPage(QWidget):
 
     def values(self) -> dict:
         return {
+            "channel_alerts_enabled": self._channel_chk.isChecked(),
             "keep_running": self._keep_running_chk.isChecked(),
             "silence_alerts_enabled": self._alerts_enabled_chk.isChecked(),
             "silence_threshold_lufs": float(self._silence_thresh_spin.value()),
@@ -48,6 +55,7 @@ class AlertsPage(QWidget):
         }
 
     def reset(self, defaults: Settings) -> None:
+        self._channel_chk.setChecked(defaults.channel_alerts_enabled)
         self._keep_running_chk.setChecked(defaults.keep_running)
         self._alerts_enabled_chk.setChecked(defaults.silence_alerts_enabled)
         self._silence_thresh_spin.setValue(int(defaults.silence_threshold_lufs))

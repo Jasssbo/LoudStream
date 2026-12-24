@@ -13,7 +13,7 @@ from loudstream_core.connectivity import ConnectionCheck
 from loudstream_core.monitor import Monitor, fill_template, format_duration, smtp_config
 from loudstream_core.notifier import Delivery, Notifier
 from loudstream_core.settings import Settings
-from loudstream_core.store import AlertStore
+from loudstream_core.store import AlertStore, stream_key
 from loudstream_core.stream_worker import Levels
 
 SETTINGS = Settings(smtp_enabled=True, smtp_host="h", smtp_from="m@radio.it",
@@ -27,6 +27,7 @@ class FakeWorker:
         self.url, self.settings, self.error = url, settings, ""
         self.connected, self.last_audio, self.loud, self.failed_at = False, None, 0.0, None
         self.failure, self.stopped, self.replaced = "", False, 0
+        self.dead, self.dead_sec = "", 0.0
 
     def start(self, delay=0.0): pass
     def stop(self): self.stopped = True
@@ -36,7 +37,9 @@ class FakeWorker:
         new.last_audio, new.loud, new.replaced = self.last_audio, self.loud, self.replaced + 1
         return new
 
-    def reading(self): return Reading(self.connected, self.last_audio, 0.0, self.loud, self.failed_at)
+    def reading(self):
+        return Reading(self.connected, self.last_audio, 0.0, self.loud, self.failed_at,
+                       self.dead, self.dead_sec)
 
 
 class Rig:
@@ -66,6 +69,7 @@ class Rig:
                 if up:
                     w.last_audio = self.clock.now
                     w.loud += 0.5
+                    w.dead_sec = w.dead_sec + 0.5 if w.dead else 0.0
                 else:
                     w.failed_at = self.clock.now
             self.monitor.tick()
@@ -450,3 +454,74 @@ def test_storage_that_does_not_answer_is_shown_and_left_to_the_watchdog(rig, mon
     monkeypatch.setattr(type(rig.monitor._queue), "hangs", True)
     assert not rig.monitor.is_running
     assert "storage" in rig.monitor.health.error
+
+
+# ── one channel is silent ────────────────────────────────────────────────────
+def test_silent_channel_is_reported_once_and_when_it_is_back(rig):
+    """The other channel keeps the loudness normal, so nobody was told."""
+    sid = rig.monitor.add("http://a/1", "Radio A", "tech@a.it")
+    rig.run(60)
+    current(rig).dead = "left"
+    rig.run(50)
+    assert rig.sent == [] and rig.monitor.snapshot(sid).dead_channel == ""
+    rig.run(600)
+    assert rig.subjects == ["[LoudStream WARNING] One channel is silent: Radio A"]
+    assert "left channel" in rig.sent[0][2] and rig.sent[0][0] == ["tech@a.it", "ops@radio.it"]
+    assert rig.monitor.snapshot(sid).dead_channel == "left"
+    assert rig.monitor.snapshot(sid).state is State.UP
+    rig.run(3600)
+    assert len(rig.sent) == 2                           # the reminder
+    current(rig).dead = ""
+    rig.run(120)
+    assert rig.subjects[2:] == ["[LoudStream RECOVERY] Both channels are back: Radio A"]
+    assert rig.monitor.snapshot(sid).dead_channel == ""
+
+
+def test_silent_channel_and_outage_are_separate_incidents(rig):
+    rig.monitor.add("http://a/1", "A")
+    rig.run(60)
+    current(rig).dead = "left"
+    rig.run(90).run(60, up=False).run(60)
+    assert [s.split("]")[0].split()[-1] for s in rig.subjects] == ["WARNING", "ALERT", "RECOVERY"]
+    current(rig).dead = ""
+    rig.run(60)
+    assert "Both channels" in rig.subjects[-1] and len(rig.sent) == 4
+
+
+def test_silent_channel_is_known_after_a_restart(rig, tmp_path, clock):
+    rig.monitor.add("http://a/1", "A")
+    current(rig).dead = "right"
+    rig.run(120)
+    after = Rig(tmp_path / "a.db", clock)
+    after.monitor.add("http://a/1", "A")
+    current(after).dead = "right"
+    after.run(120)
+    assert after.sent == []
+    current(after).dead = ""
+    after.run(60)
+    assert len(after.sent) == 1 and "Both channels" in after.subjects[0]
+
+
+def test_channel_check_can_be_turned_off(tmp_path, clock):
+    rig = Rig(tmp_path / "b.db", clock, dataclasses.replace(SETTINGS, channel_alerts_enabled=False))
+    sid = rig.monitor.add("http://a/1", "A")
+    current(rig).dead = "right"
+    rig.run(300)
+    assert rig.sent == [] and rig.monitor.snapshot(sid).dead_channel == ""
+    rig.monitor.configure(SETTINGS)
+    rig.run(5)
+    assert len(rig.sent) == 1
+    rig.monitor.configure(dataclasses.replace(SETTINGS, channel_alerts_enabled=False))
+    current(rig).dead = ""
+    rig.run(120)
+    assert len(rig.sent) == 1 and rig.store.open_incident_age(stream_key("http://a/1") + "/channel") is None
+
+
+def test_incident_of_a_channel_ends_with_the_stream(rig):
+    sid = rig.monitor.add("http://a/1", "A")
+    current(rig).dead = "right"
+    rig.run(120)
+    rig.monitor.remove(sid)
+    rig.workers = {}
+    rig.run(120)
+    assert rig.store.open_incident_age(stream_key("http://a/1") + "/channel") is None
