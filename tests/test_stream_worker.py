@@ -286,7 +286,8 @@ def test_an_answer_of_the_server_is_told_from_a_dead_connection(serve):
         worker = StreamWorker(url, Settings())
         worker.start()
         try:
-            assert wait_for(lambda worker=worker: worker.error)
+            # Windows can take many seconds to report a refused connection
+            assert wait_for(lambda worker=worker: worker.error, 30)
             assert (worker.answered_at is not None) == answers
         finally:
             worker.stop()
