@@ -172,6 +172,22 @@ def test_wrong_password_retries_slowly_but_new_settings_retry_now(store, clock):
     assert n.process_once()
 
 
+def test_new_settings_are_used_at_once_even_if_the_store_was_busy(store, clock, monkeypatch):
+    n = Notifier(store, ON, FakeSend(smtplib.SMTPAuthenticationError(535, b"no")))
+    report(store)
+    clock.now += 3
+    n.process_once()
+
+    def locked():
+        raise OSError("database is locked")
+    with monkeypatch.context() as broken:
+        broken.setattr(store, "retry_now", locked)
+        n.configure(ON)         # called by the window: must neither fail nor wait
+        with pytest.raises(OSError):
+            n.process_once()
+    assert n.process_once()
+
+
 def test_recipient_parsing():
     assert split_recipients("a@x.it; b@y.it,a@x.it  o'neil@x.ie") == (["a@x.it", "b@y.it", "o'neil@x.ie"], [])
     assert split_recipients("nonsense, a@x") == ([], ["nonsense", "a@x"])

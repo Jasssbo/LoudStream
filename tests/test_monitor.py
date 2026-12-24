@@ -1,9 +1,12 @@
 import dataclasses
+import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
+from fakes import wait_for
 
 from loudstream_core.alerts import Problem, Reading, State
 from loudstream_core.connectivity import ConnectionCheck
@@ -280,6 +283,59 @@ def test_removed_outage_is_forgotten_once_the_storage_works_again(rig, monkeypat
     assert rig.store.open_incident_age(key) is not None
     rig.run(70)
     assert rig.store.open_incident_age(key) is None
+
+
+def test_locked_database_stops_neither_monitoring_nor_the_window(tmp_path):
+    """Another process holding the file blocked both for 10 s per stream, and no alert was confirmed."""
+    settings = dataclasses.replace(SETTINGS, alert_confirm_seconds=1)
+    store = AlertStore(tmp_path / "a.db")
+    monitor = Monitor(settings, store, Notifier(store, smtp_config(settings), lambda *a: Delivery()),
+                      worker_factory=FakeWorker, connection=ConnectionCheck(lambda host, port: True))
+    ids = [monitor.add(f"http://a/{i}", f"R{i}") for i in range(3)]
+    for stream in monitor._streams.values():
+        stream.worker.reading = lambda: Reading(False, failed_at=time.monotonic())
+    other = sqlite3.connect(store.path, isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    monitor.start()
+    try:
+        assert wait_for(lambda: monitor.snapshot(ids[0]).state is State.DOWN, 4)
+        time.sleep(1)       # the reports are waiting for the database now
+        before = monitor.snapshot(ids[1]).problem_for
+        time.sleep(1)
+        assert monitor.snapshot(ids[1]).problem_for - before > 0.5
+        began = time.monotonic()
+        monitor.remove(ids[2])
+        monitor.configure(settings)
+        assert time.monotonic() - began < 0.5
+        other.execute("ROLLBACK")
+        assert wait_for(lambda: all(
+            other.execute("SELECT 1 FROM incidents WHERE stream_key=?", (stream.key,)).fetchone()
+            for stream in monitor._streams.values()), 5)
+    finally:
+        if other.in_transaction:
+            other.execute("ROLLBACK")
+        monitor.stop()
+        other.close()
+
+
+def test_short_outage_during_a_storage_failure_is_still_reported(rig, monkeypatch, clock):
+    """Down and recovered while nothing could be stored: people must hear about both."""
+    rig.monitor.add("http://a/1", "A")
+    rig.run(60)
+
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+    with monkeypatch.context() as broken:
+        for name in ("report_problem", "report_recovery", "open_incident_age"):
+            broken.setattr(rig.store, name, locked)
+        rig.run(60, up=False)
+        assert "locked" in rig.monitor.health.error
+        rig.run(60)
+    assert rig.sent == []
+    rig.run(5)
+    [(_, subject, body)] = rig.sent         # both are waiting for the same people: one email
+    assert "now recovered" in subject and "Down Duration: 30s" in body and "Problem lasted: 1m 00s" in body
+    assert rig.monitor.health.error == ""
 
 
 def test_password_in_the_address_is_not_mailed(rig):

@@ -4,6 +4,7 @@ A front end adds streams, reads :class:`StreamSnapshot` and shows it. It takes n
 decisions, so monitoring works the same with a window, without one, or with a frozen one.
 """
 
+import functools
 import itertools
 import logging
 import threading
@@ -18,6 +19,7 @@ from .notifier import MailHealth, Notifier, SmtpConfig, split_recipients
 from .privacy import hide_login
 from .settings import Settings
 from .store import AlertStore, NewMail, stream_key
+from .store_queue import StoreQueue
 from .stream_worker import DisplayData, Levels, StreamWorker
 
 log = logging.getLogger(__name__)
@@ -91,6 +93,7 @@ class Monitor:
                  connection: ConnectionCheck | None = None):
         self._settings = settings
         self._store, self._notifier = store, notifier
+        self._queue = StoreQueue()      # the only way to the store: it may block
         self._clock, self._wall, self._new_worker = clock, wall_clock, worker_factory
         self._streams: dict[int, _Stream] = {}
         self._removed: dict[str, float] = {}    # stream key -> when; its incident is still stored
@@ -105,6 +108,7 @@ class Monitor:
     # ── commands ─────────────────────────────────────────────────────────────
     def start(self) -> None:
         self._notifier.start()
+        self._queue.start()
         self._thread = threading.Thread(target=self._run, name="monitor", daemon=True)
         self._thread.start()
 
@@ -114,6 +118,7 @@ class Monitor:
         if self._thread:
             self._thread.join(3)
         self._forget_removed(at_once=True)
+        self._queue.stop()
         with self._lock:
             for stream in self._streams.values():
                 stream.worker.stop()
@@ -145,14 +150,8 @@ class Monitor:
             for key in due:
                 del self._removed[key]
         for key in due:
-            if key in used:
-                continue
-            try:
-                self._store.forget(key)
-            except Exception:
-                log.exception("Could not clear the alert state of a removed stream")
-                with self._lock:
-                    self._removed.setdefault(key, now)      # try again later
+            if key not in used:
+                self._queue.put(key, lambda key=key: self._store.forget(key))
 
     def rename(self, stream_id: int, name: str) -> None:
         with self._lock:
@@ -186,8 +185,9 @@ class Monitor:
                               mail.pending)
         if self._store.problem:
             return MailHealth(self._store.problem, mail.pending)
-        if self._problem or mail.error or not (s.silence_alerts_enabled and s.smtp_enabled):
-            return MailHealth(self._problem or mail.error, mail.pending)
+        error = self._problem or self._queue.problem or mail.error
+        if error or not (s.silence_alerts_enabled and s.smtp_enabled):
+            return MailHealth(error, mail.pending)
         with self._lock:
             lost = [x.name or x.url for x in self._streams.values() if not self._recipients(x)]
         if lost:
@@ -218,6 +218,8 @@ class Monitor:
             problem = problem or f"Alert problem: {exc}"
         self._problem = problem
         self._forget_removed()
+        if not self._queue.started:     # without start(), e.g. in tests, there is no other thread
+            self._queue.process()
 
     def _check_connection(self, streams: list[_Stream]) -> None:
         s, now = self._settings, self._clock()
@@ -230,9 +232,10 @@ class Monitor:
         recipients = ", ".join(split_recipients(s.global_alert_email)[0])
         if held and recipients and s.silence_alerts_enabled:
             end = self._wall()
-            self._store.notify("this-pc", NewMail("This PC", recipients, _OFFLINE_SUBJECT, fill_template(
+            mail = NewMail("This PC", recipients, _OFFLINE_SUBJECT, fill_template(
                 _OFFLINE_BODY, count=str(len(streams)), start=_timestamp(end - (now - since)),
-                end=_timestamp(end))))
+                end=_timestamp(end)))
+            self._queue.put("this-pc", lambda: self._store.notify("this-pc", mail))
 
     def _failed_together(self) -> str:
         """A hint for the reader when every stream has a problem at the same time."""
@@ -272,30 +275,39 @@ class Monitor:
             lasted = (down_for if first_notice else 0.0) or alert.incident_for(now)
             subject, body = ((s.alert_subject, s.alert_body) if kind == "down"
                              else (s.unstable_subject, s.unstable_body))
-            self._store.report_problem(stream.key, kind, s.alert_cooldown_mins * 60.0,
-                                       self._mail(stream, recipients, subject, body + self._failed_together(),
-                                                  alert.problem, lasted),
-                                       alert.incident_for(now))
+            mail = self._mail(stream, recipients, subject, body + self._failed_together(),
+                              alert.problem, lasted)
+            began = now - alert.incident_for(now)
+            self._queue.put(stream.key, lambda: self._store.report_problem(
+                stream.key, kind, s.alert_cooldown_mins * 60.0, mail, self._clock() - began))
             stream.reported = kind
 
         if alert.state is State.UP and (stream.reported or stream.first_settle):
             # first_settle: a problem reported before a restart is closed by the new process.
-            age = self._store.open_incident_age(stream.key)
-            if age is not None and can_mail:
-                recovered = kinds.get(EventKind.RECOVERED)
-                lasted = recovered.duration_sec if recovered else age
-                self._store.report_recovery(stream.key, self._mail(
-                    stream, recipients, s.recovery_subject, s.recovery_body, None, lasted))
-            elif age is not None:
-                self._store.forget(stream.key)
+            recovered = kinds.get(EventKind.RECOVERED)
+            # The mail states the time of the recovery, even if storing it is delayed.
+            mail_for = functools.partial(self._mail, stream, recipients, s.recovery_subject, s.recovery_body,
+                                         None, at=self._wall()) if can_mail else None
+            self._queue.put(stream.key, functools.partial(
+                self._close_incident, stream.key, mail_for, recovered.duration_sec if recovered else None))
             stream.reported = None
             stream.first_settle = False
+
+    def _close_incident(self, key: str, mail_for: Callable[[float], NewMail] | None,
+                        lasted: float | None) -> None:
+        age = self._store.open_incident_age(key)
+        if age is None:
+            return
+        if mail_for:
+            self._store.report_recovery(key, mail_for(age if lasted is None else lasted))
+        else:
+            self._store.forget(key)
 
     def _recipients(self, stream: _Stream) -> str:
         return ", ".join(split_recipients(f"{stream.email},{self._settings.global_alert_email}")[0])
 
     def _mail(self, stream: _Stream, recipients: str, subject: str, body: str,
-              problem: Problem | None, lasted: float) -> NewMail:
+              problem: Problem | None, lasted: float, at: float | None = None) -> NewMail:
         address = hide_login(stream.url)
         name = stream.name or address
         reason = problem.value if problem else ""
@@ -303,6 +315,6 @@ class Monitor:
             reason += f" ({stream.worker.error})"
         values = {
             "stream_name": name, "stream_url": address, "down_duration": format_duration(lasted),
-            "reason": reason, "time": _timestamp(self._wall()),
+            "reason": reason, "time": _timestamp(self._wall() if at is None else at),
         }
         return NewMail(name, recipients, fill_template(subject, **values), fill_template(body, **values))

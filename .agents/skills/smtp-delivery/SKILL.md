@@ -13,6 +13,7 @@ description: Email alert delivery, retries, outbox, SMTP settings and password s
 - **At least once**: a crash between acceptance and `delivered()` can repeat one email. That is preferred to losing it. Repeats keep the same `Message-ID`.
 - **Patient**: wait `CONFIRMATION_TIMEOUT_SEC` after handing over the message. Giving up after 15 s sent 16 copies in an hour. The lease in `claim_due` must stay longer.
 - **Restrained**: final rejections (5xx) and unknown outcomes are retried slowly (`retry_delay`), or the provider may block the account.
+- **Never waited for**: the database can block for 10 s per call. `Monitor` reaches it only through `StoreQueue`, the window never.
 - **Works without a disk**: `AlertStore` continues in memory and tries the disk again every minute.
 - **In order**: everything waiting for the same recipients is sent as one email, oldest first.
 - An error during `QUIT` is not a failure: the message was already accepted.

@@ -211,6 +211,7 @@ class Notifier:
         self._poll_sec, self._settle_sec = poll_sec, settle_sec
         self._error = ""
         self._pending = 0
+        self._retry_now = False
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
@@ -227,7 +228,7 @@ class Notifier:
         """Use new settings, and try waiting mail again straight away."""
         self._config = config
         self._error = ""
-        self._store.retry_now()
+        self._retry_now = True      # by the sending thread: the store may block, the window must not
         self._wake.set()
 
     def start(self) -> None:
@@ -255,6 +256,13 @@ class Notifier:
 
     def process_once(self) -> bool:
         """Try one email. Returns True if one was due."""
+        if self._retry_now:
+            self._retry_now = False     # first: settings may change again meanwhile
+            try:
+                self._store.retry_now()
+            except Exception:
+                self._retry_now = True
+                raise
         if expired := self._store.drop_older_than(_EXPIRE_SEC):
             log.error("%d alert email(s) could not be delivered for 24 hours and were discarded", expired)
         self._pending = self._store.pending()
