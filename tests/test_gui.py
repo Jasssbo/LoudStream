@@ -96,6 +96,13 @@ def test_preset_problems_are_shown_at_startup(app, make_window, tmp_path):
     assert "missing" in w.messages[0] and "Bad" in w.messages[0]
 
 
+def test_unreadable_preset_does_not_prevent_the_start(app, make_window, tmp_path):
+    (tmp_path / "presets").mkdir()
+    (tmp_path / "presets" / "default.csv").write_text('name,url\n"' + "x" * 200_000)
+    w = make_window(Settings())
+    assert until(app, lambda: any("could not be read" in m for m in w.messages))
+
+
 def test_options_round_trip(app, make_window, tmp_path):
     w = make_window()
     dialog = LoudStream.OptionsDialog(w._settings, w._settings_store, w._standards, w)

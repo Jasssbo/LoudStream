@@ -41,6 +41,14 @@ def test_excel_workbook_is_rejected(tmp_path):
         load_preset(path)
 
 
+def test_broken_quoting_is_an_error_the_program_expects(tmp_path):
+    """One quote that is never closed swallows the file; the program did not start with such a preset."""
+    path = tmp_path / "p.csv"
+    path.write_text('name,url\n"' + "x" * 200_000)
+    with pytest.raises(ValueError, match="CSV"):
+        load_preset(path)
+
+
 def test_urls():
     assert is_valid_stream_url("https://radio.it:8000/live")
     for bad in ("file:///etc/passwd", "http://", "http://a b", "http://a\n", "", None, "http://[bad"):

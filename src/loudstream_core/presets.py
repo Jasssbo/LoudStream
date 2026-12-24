@@ -63,8 +63,12 @@ def load_preset(path: Path, limit: int = MAX_STREAMS, already: frozenset[str] = 
     except UnicodeDecodeError:
         text = raw.decode("cp1252", errors="replace")
 
+    try:
+        rows = _rows(text)
+    except csv.Error as exc:
+        raise ValueError(f"This is not a valid CSV file ({exc}).") from exc
     report, seen = PresetReport(), set(already)
-    for number, row in enumerate(_rows(text), 1):
+    for number, row in enumerate(rows, 1):
         cells = [_unescape(c) for c in row] + ["", "", ""]
         name, url, email = cells[:3]
         if not any((name, url, email)) or (number == 1 and url.lower() == "url"):
