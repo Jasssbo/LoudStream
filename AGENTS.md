@@ -20,7 +20,7 @@ Everything except the GUI is in `src/loudstream_core/`. Each module has one job 
 | Module | Job |
 |---|---|
 | `stream_worker` | connect, decode, reconnect, waveform and spectrum |
-| `privacy` | hides logins in addresses; use it for every text shown, logged or mailed |
+| `privacy` | hides logins and tokens in addresses; use it for every text shown, logged or mailed |
 | `tls` | verify the certificates of HTTPS streams, and explain a refusal |
 | `retry_policy` | when to try a stream again, `Retry-After`, user agent |
 | `analyzer` | loudness only |

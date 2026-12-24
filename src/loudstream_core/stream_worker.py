@@ -17,7 +17,7 @@ from av.audio.resampler import AudioResampler
 
 from .alerts import Reading
 from .analyzer import FLOOR_LUFS, AudioAnalyzer
-from .privacy import hide_login
+from .privacy import hide_secrets
 from .retry_policy import USER_AGENT, RetryPolicy
 from .settings import Settings
 from .tls import certificate_problem, ffmpeg_options
@@ -194,7 +194,7 @@ class StreamWorker:
                 self._receive()
                 message = "The server ended the stream"
             except Exception as exc:
-                error, message = exc, hide_login(str(exc)) or type(exc).__name__
+                error, message = exc, hide_secrets(str(exc)) or type(exc).__name__
                 self._expect(_OPEN_TIMEOUT_SEC)     # the server may be asked about its certificate
                 if self._live_since is not None:
                     asked_about = ""

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from .alerts import ChannelAlert, EventKind, Problem, State, StreamAlertState
 from .connectivity import ConnectionCheck
 from .notifier import MailHealth, Notifier, smtp_config, split_recipients
-from .privacy import hide_login
+from .privacy import hide_secrets
 from .settings import Settings
 from .store import AlertStore, NewMail, stream_key
 from .store_queue import StoreQueue
@@ -275,7 +275,7 @@ class Monitor:
         stream.replaced += 1
         stream.hangs_since = None
         stream.may_replace_at = now + min(_REPLACE_AFTER_SEC * 2 ** stream.replaced, _REPLACE_SLOWEST_SEC)
-        log.error("The receiver of '%s' %s; starting another", stream.name or hide_login(stream.url),
+        log.error("The receiver of '%s' %s; starting another", stream.name or hide_secrets(stream.url),
                   "had stopped" if failure == "stopped" else failure)
         old.stop()
         stream.worker.start()
@@ -395,7 +395,7 @@ class Monitor:
 
     def _mail(self, stream: _Stream, recipients: str, subject: str, body: str,
               problem: Problem | None, lasted: float, at: float | None = None) -> NewMail:
-        address = hide_login(stream.url)
+        address = hide_secrets(stream.url)
         name = stream.name or address
         reason = problem.value if problem else ""
         if problem is Problem.DISCONNECTED and stream.worker.error:

@@ -18,6 +18,7 @@ Mostra forma d'onda, spettro, loudness short-term e correlazione stereo di ogni 
 - **Correlazione stereo**, forma d'onda e spettro logaritmico a 256 punti (20 Hz - 20 kHz).
 - **Allarmi per caduta, silenzio e instabilità** via email, descritti sotto.
 - **Ascolto** di ogni stream tramite `ffplay`.
+- **Segreti negli indirizzi degli stream** (login, `?token=…` e simili) esclusi da email, log e finestra. Una chiave che fa parte del percorso non è riconoscibile.
 - **Password SMTP protetta**: DPAPI su Windows, portachiavi di sistema su Linux. Se nessuno dei due funziona, LoudStream chiede conferma prima di salvarla in chiaro.
 
 ## Allarmi

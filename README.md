@@ -18,6 +18,7 @@ It shows waveform, spectrum, short-term loudness and stereo correlation for each
 - **Stereo correlation**, waveform and a 256-point logarithmic spectrum (20 Hz to 20 kHz).
 - **Outage, silence and instability alerts** by email, described below.
 - **Audio preview** of any stream through `ffplay`.
+- **Secrets in stream addresses** (logins, `?token=…` and similar) are left out of emails, logs and the window. A key that is part of the path cannot be recognised.
 - **Protected SMTP password**: Windows DPAPI, or the system keyring on Linux. If neither works, LoudStream asks before saving it unencrypted.
 
 ## Alerts

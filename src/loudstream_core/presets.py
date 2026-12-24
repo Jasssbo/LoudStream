@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .notifier import split_recipients
+from .privacy import hide_secrets
 from .settings import write_atomic
 
 MAX_STREAMS = 16
@@ -73,7 +74,7 @@ def load_preset(path: Path, limit: int = MAX_STREAMS, already: frozenset[str] = 
         name, url, email = cells[:3]
         if not any((name, url, email)) or (number == 1 and url.lower() == "url"):
             continue
-        label = f"Line {number} ({name or url or 'no name'})"
+        label = f"Line {number} ({name or hide_secrets(url) or 'no name'})"
         if not is_valid_stream_url(url):
             report.problems.append(f"{label}: not a valid http/https address, not monitored")
         elif url in seen:

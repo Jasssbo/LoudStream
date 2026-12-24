@@ -22,7 +22,7 @@ from PyQt6.QtWidgets import (
 from loudstream_core.alerts import Problem, State
 from loudstream_core.monitor import Monitor, fill_template
 from loudstream_core.presets import PresetStream
-from loudstream_core.privacy import hide_login
+from loudstream_core.privacy import hide_secrets
 from loudstream_core.settings import Settings
 from loudstream_core.standards import MeteringStandard
 from loudstream_core.stream_worker import WAVEFORM_HISTORY, DisplayData
@@ -61,7 +61,7 @@ class StreamCard(QFrame):
         self._monitor = monitor
         self.apply_settings(settings, standard)
         self.url = stream.url
-        self._address = hide_login(stream.url)   # for display
+        self._address = hide_secrets(stream.url)   # for display
         self.index = index
         self._custom_name = stream.name.strip()  # from the user or the CSV
         self._email = stream.email
