@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 from fakes import wait_for
 
+from loudstream_core import stream_worker
 from loudstream_core.alerts import AlertPolicy, EventKind, StreamAlertState
 from loudstream_core.settings import Settings
 from loudstream_core.stream_worker import DisplayData, StreamWorker
@@ -34,6 +35,27 @@ def test_receives_measures_and_recovers_from_a_real_stream(station):
         worker.stop()
         worker.join(5)
     assert not worker.reading().connected
+
+
+def test_failure_of_the_retry_rules_does_not_end_monitoring(monkeypatch, caplog):
+    monkeypatch.setattr(stream_worker, "_FALLBACK_WAIT_SEC", 0.01, raising=False)
+    attempts = []
+
+    def refuse(*args, **kwargs):
+        attempts.append(1)
+        raise OSError("refused")
+
+    def broken(*args):
+        raise RuntimeError("http://me:hunter2@x")
+    worker = StreamWorker("http://x", Settings(), open_stream=refuse)
+    worker._retry.wait_after = broken
+    worker.start()
+    try:
+        assert wait_for(lambda: len(attempts) > 2, 3)
+    finally:
+        worker.stop()
+        worker.join(5)
+    assert "RuntimeError" in caplog.text and "hunter2" not in caplog.text
 
 
 def test_stalled_stream_stops_updating(station):

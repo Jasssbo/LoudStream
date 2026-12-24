@@ -7,6 +7,7 @@ A server that asks for a pause gets it.
 
 import base64
 import email.utils
+import http.client
 import random
 import time
 import urllib.error
@@ -41,7 +42,7 @@ def parse_retry_after(value: str | None, wall_now: float) -> float | None:
         return None
     try:
         return max(0.0, float(int(value)))
-    except ValueError:
+    except (ValueError, OverflowError):
         pass
     try:
         return max(0.0, email.utils.parsedate_to_datetime(value).timestamp() - wall_now)
@@ -64,7 +65,7 @@ def ask_retry_after(url: str) -> float | None:
     except urllib.error.HTTPError as exc:
         with exc:
             return parse_retry_after(exc.headers.get("Retry-After"), time.time())
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):    # the last: not HTTP, e.g. "ICY 200 OK"
         return None
 
 

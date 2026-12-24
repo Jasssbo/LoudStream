@@ -31,6 +31,7 @@ _SPECTRUM_INTERVAL_SEC = 0.20
 _CHUNK_SEC = 0.1
 
 _STABLE_CONNECTION_SEC = 10.0
+_FALLBACK_WAIT_SEC = 30.0
 
 # FFmpeg's socket timeouts see only a silent network. These also end a connection on which data
 # arrives but no audio comes out, e.g. after the encoder was replaced by another codec.
@@ -177,7 +178,11 @@ class StreamWorker:
             if self._live_since is not None and self._heard_at - self._live_since >= _STABLE_CONNECTION_SEC:
                 self._retry.connected()
             down_for = now - (last_audio if last_audio is not None else started)
-            wait = self._retry.wait_after(error, down_for, self.settings.alert_confirm_seconds)
+            try:
+                wait = self._retry.wait_after(error, down_for, self.settings.alert_confirm_seconds)
+            except Exception as exc:    # this thread must never end by itself; the text may hold a login
+                log.error("Could not plan the next attempt: %s", type(exc).__name__)
+                wait = _FALLBACK_WAIT_SEC
             if message != logged or self._live_since is not None:  # not once per retry, for days
                 logged = message
                 log.warning("%s: %s; retrying", urllib.parse.urlsplit(self.url).hostname, message)

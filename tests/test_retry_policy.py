@@ -87,6 +87,7 @@ def test_header_formats():
     assert parse_retry_after("Thu, 01 Jan 1970 00:02:00 GMT", 20) == 100
     assert parse_retry_after("Thu, 01 Jan 1970 00:02:00 GMT", 500) == 0
     assert [parse_retry_after(v, 0) for v in (None, "", "soon", "-5")] == [None, None, None, 0]
+    assert parse_retry_after("1" + "0" * 400, 0) is None
 
 
 def test_asking_a_real_server(serve):

@@ -6,6 +6,7 @@ These use only the public interface: worker + alert rules, or the notifier.
 import asyncio
 import time
 
+import pytest
 from fakes import encode, wait_for
 
 from loudstream_core import notifier
@@ -177,3 +178,33 @@ def test_password_in_the_address_stays_out_of_logs_and_messages(serve, caplog):
         worker.stop()
     assert "404" in worker.error and "/live" in worker.error
     assert "hunter2" not in worker.error + caplog.text
+
+
+@pytest.mark.parametrize("answer_to_question", [
+    b"ICY 200 OK\r\n\r\n",
+    b"HTTP/1.0 503 Busy\r\nRetry-After: 1" + b"0" * 400 + b"\r\nContent-Length: 0\r\n\r\n",
+], ids=["icy", "absurd-pause"])
+def test_strange_answer_to_the_retry_question_does_not_end_monitoring(serve, answer_to_question):
+    """The thread died, so the stream was reported as down for ever, even after its return."""
+    mp3, requests = encode("libmp3lame", "mp3", 3), []
+
+    def answer(request):
+        requests.append(1)
+        if len(requests) == 1:
+            request.send_error(503)
+        elif len(requests) == 2:    # the question about Retry-After
+            request.wfile.write(answer_to_question)
+        else:
+            request.send_response(200)
+            request.end_headers()
+            while True:
+                for i in range(0, len(mp3), len(mp3) // 30):
+                    request.wfile.write(mp3[i:i + len(mp3) // 30])
+                    time.sleep(0.09)
+
+    worker = StreamWorker(serve(answer), Settings())
+    worker.start()
+    try:
+        assert wait_for(lambda: worker.reading().connected)
+    finally:
+        worker.stop()
