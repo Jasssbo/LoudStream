@@ -6,14 +6,18 @@ monitoring nor the window may wait for it. Work is kept until it succeeds, in or
 
 import logging
 import threading
+import time
 from collections.abc import Callable
 
 log = logging.getLogger(__name__)
 
+_HANGS_SEC = 600.0      # a locked database gives up after 10 s per operation
+
 
 class StoreQueue:
-    def __init__(self, retry_sec: float = 1.0):
-        self._retry_sec = retry_sec
+    def __init__(self, retry_sec: float = 1.0, clock: Callable[[], float] = time.monotonic):
+        self._retry_sec, self._clock = retry_sec, clock
+        self._round_began = clock()
         self._waiting: list[tuple[str, Callable[[], None]]] = []
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -25,7 +29,18 @@ class StoreQueue:
     def started(self) -> bool:
         return self._thread is not None
 
+    @property
+    def hangs(self) -> bool:
+        """The disk does not answer. Another thread would only wait for the same disk."""
+        return self.started and self._clock() - self._round_began > _HANGS_SEC
+
+    def keep_running(self) -> None:
+        if self.started and not self._thread.is_alive() and not self._stop.is_set():
+            log.error("The thread that stores alerts had stopped; starting it again")
+            self.start()
+
     def start(self) -> None:
+        self._round_began = self._clock()
         self._thread = threading.Thread(target=self._run, name="alert-store", daemon=True)
         self._thread.start()
 
@@ -46,6 +61,7 @@ class StoreQueue:
 
     def _run(self) -> None:
         while not self._stop.is_set():
+            self._round_began = self._clock()
             self._wake.wait(self._retry_sec)
             self._wake.clear()
             self.process()

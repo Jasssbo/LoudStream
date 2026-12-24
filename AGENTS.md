@@ -56,12 +56,14 @@ The GUI is being moved from `src/LoudStream.py` into `src/loudstream_gui/`. New 
    Settings are never global: `MainWindow._on_config_changed` replaces them and tells every part that uses them.
 3. An email leaves the outbox only after the server accepted it.
 4. Time, network and storage are passed in. Alert tests use a fake clock, never `sleep`.
-5. Intervals use `time.monotonic()`; wall-clock time is for text and for the store.
-6. Every alert or email fix starts with a test that fails without it.
-7. Never log or print passwords. Tests never touch the real keyring or user folder (`tests/conftest.py`).
-8. A number or feature in the README needs a test or a source. Update `README_ita.md` as well.
-9. Code, comments and UI text are in English.
-10. No third-party services: only the streams, the user's mail server and the user's own machines.
+5. Every background thread is checked by `Monitor`: `StreamWorker.failure`, `keep_running()` of `Notifier` and
+   `StoreQueue`. The monitor thread itself is checked by the watchdog. A new thread needs the same.
+6. Intervals use `time.monotonic()`; wall-clock time is for text and for the store.
+7. Every alert or email fix starts with a test that fails without it.
+8. Never log or print passwords. Tests never touch the real keyring or user folder (`tests/conftest.py`).
+9. A number or feature in the README needs a test or a source. Update `README_ita.md` as well.
+10. Code, comments and UI text are in English.
+11. No third-party services: only the streams, the user's mail server and the user's own machines.
 
 ## Commands
 

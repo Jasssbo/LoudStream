@@ -26,6 +26,9 @@ log = logging.getLogger(__name__)
 
 TICK_SEC = 0.25
 _STUCK_SEC = 20.0
+# A thread that hangs cannot be ended, so replacing it again waits longer each time
+_REPLACE_AFTER_SEC = 30.0
+_REPLACE_SLOWEST_SEC = 3600.0
 # After this PC was offline: longest wait until every stream has been tried again
 _RECONNECT_GRACE_SEC = 40.0
 # Loading a preset removes every stream and adds the new list. A stream that is back within this
@@ -79,6 +82,9 @@ class _Stream:
         self.worker, self.alert = worker, alert
         self.reported: str | None = None    # problem kind already handed to the store
         self.first_settle = True
+        self.hangs_since: float | None = None
+        self.replaced = 0
+        self.may_replace_at = float("-inf")
         self.snapshot = StreamSnapshot(alert.state, alert.problem, 0.0, False, Levels(), "")
 
 
@@ -177,6 +183,10 @@ class Monitor:
         """What prevents alert emails from arriving, if anything."""
         mail = self._notifier.health
         s = self._settings
+        if self._queue.hangs:
+            return MailHealth("The alert storage does not answer. Restart LoudStream", mail.pending)
+        if self._thread and not self.is_running:
+            return MailHealth("Monitoring has stopped. Restart LoudStream", mail.pending)
         if self._connection.offline_since is not None:
             return MailHealth("This PC seems to be offline: no stream and no mail server can be reached",
                               mail.pending)
@@ -193,13 +203,16 @@ class Monitor:
 
     @property
     def is_running(self) -> bool:
-        """False if the streams are no longer being checked, whatever the reason."""
-        return self._clock() - self._last_tick < _STUCK_SEC
+        """False if only a restart can help: the watchdog then restarts LoudStream."""
+        return self._clock() - self._last_tick < _STUCK_SEC and not self._queue.hangs
 
     # ── loop ─────────────────────────────────────────────────────────────────
     def _run(self) -> None:
         while not self._stop.wait(TICK_SEC):
-            self.tick()
+            try:
+                self.tick()
+            except Exception:       # nothing may end this thread
+                log.exception("Monitoring round failed")
 
     def tick(self) -> None:
         """Check every stream once. A failure in one never stops the others."""
@@ -208,6 +221,7 @@ class Monitor:
         problem = ""
         for stream in streams:
             try:
+                self._keep_receiving(stream)
                 self._check(stream)
             except Exception as exc:
                 if not self._problem:
@@ -219,10 +233,38 @@ class Monitor:
             log.exception("Could not check the connection of this PC")
             problem = problem or f"Alert problem: {exc}"
         self._problem = problem
+        self._queue.keep_running()
+        self._notifier.keep_running()
         self._forget_removed()
         self._last_tick = self._clock()
         if not self._queue.started:     # without start(), e.g. in tests, there is no other thread
             self._queue.process()
+
+    def _keep_receiving(self, stream: _Stream) -> None:
+        """Replace the thread of a stream that died or hangs; the alert state goes on unchanged."""
+        failure, now = stream.worker.failure, self._clock()
+        if stream.alert.state is State.UP and not failure:
+            stream.replaced = 0
+        if failure != "hangs":
+            stream.hangs_since = None
+        elif stream.hangs_since is None:
+            stream.hangs_since = now
+        # After the PC was asleep a thread looks late until it has noticed that time has passed
+        waits = stream.hangs_since is not None and now - stream.hangs_since < _REPLACE_AFTER_SEC
+        if not failure or waits or now < stream.may_replace_at:
+            return
+        with self._lock:
+            if stream not in self._streams.values():
+                return
+            old, stream.worker = stream.worker, stream.worker.replacement()
+            stream.worker.settings = self._settings
+        stream.replaced += 1
+        stream.hangs_since = None
+        stream.may_replace_at = now + min(_REPLACE_AFTER_SEC * 2 ** stream.replaced, _REPLACE_SLOWEST_SEC)
+        log.error("The receiver of '%s' %s; starting another", stream.name or hide_login(stream.url),
+                  "had stopped" if failure == "stopped" else failure)
+        old.stop()
+        stream.worker.start()
 
     def _check_connection(self, streams: list[_Stream]) -> None:
         s, now = self._settings, self._clock()

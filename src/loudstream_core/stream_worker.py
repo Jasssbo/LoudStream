@@ -39,6 +39,7 @@ _FALLBACK_WAIT_SEC = 30.0
 _OPEN_TIMEOUT_SEC = 20.0
 _READ_TIMEOUT_SEC = 25.0
 _UNDECODABLE_SEC = 5.0
+_LATE_SEC = 45.0        # beyond its own limit, a thread this late is stuck in a library or the system
 
 # Segmented formats deliver many seconds at once and then nothing. Received audio counts as
 # lasting for its playing time, up to this limit.
@@ -100,6 +101,7 @@ class StreamWorker:
         self._stop = threading.Event()
         self._live_since: float | None = None   # first audio of the current connection
         self._thread: threading.Thread | None = None
+        self._due = math.inf        # when the thread shows itself again at the latest
         self._lock = threading.Lock()
         # Shared with other threads, guarded by _lock
         self._connected = False
@@ -117,6 +119,7 @@ class StreamWorker:
 
     # ── control ──────────────────────────────────────────────────────────────
     def start(self, delay: float = 0.0) -> None:
+        self._expect(delay)
         self._thread = threading.Thread(target=self._run, args=(delay,), name="stream", daemon=True)
         self._thread.start()
 
@@ -127,6 +130,27 @@ class StreamWorker:
     def join(self, timeout: float | None = None) -> None:
         if self._thread:
             self._thread.join(timeout)
+
+    def _expect(self, seconds: float) -> None:
+        self._due = self._clock() + seconds + _LATE_SEC
+
+    @property
+    def failure(self) -> str:
+        """"stopped" or "hangs" if the thread no longer does its work, otherwise empty."""
+        if self._thread is None or self._stop.is_set():
+            return ""
+        if not self._thread.is_alive():
+            return "stopped"
+        return "hangs" if self._clock() > self._due else ""
+
+    def replacement(self) -> "StreamWorker":
+        """A new worker that knows what was received, so that no outage is invented or forgotten."""
+        new = StreamWorker(self.url, self.settings, self._clock, self._open)
+        with self._lock:
+            new._last_audio, new._loud_total = self._last_audio, self._loud_total
+            new._failed_at, new._version = self._failed_at, self._version
+        new._error = "The receiver failed inside LoudStream and was started again"
+        return new
 
     # ── results ──────────────────────────────────────────────────────────────
     def reading(self) -> Reading:
@@ -163,11 +187,13 @@ class StreamWorker:
         started = self._clock()
         while not self._stop.is_set():
             self._live_since = error = None
+            self._expect(_OPEN_TIMEOUT_SEC)
             try:
                 self._receive()
                 message = "The server ended the stream"
             except Exception as exc:
                 error, message = exc, hide_login(str(exc)) or type(exc).__name__
+                self._expect(_OPEN_TIMEOUT_SEC)     # the server may be asked about its certificate
                 if self._live_since is not None:
                     asked_about = ""
                 elif self.url.lower().startswith("https:") and not isinstance(
@@ -195,6 +221,7 @@ class StreamWorker:
             if message != logged or self._live_since is not None:  # not once per retry, for days
                 logged = message
                 log.warning("%s: %s; retrying", urllib.parse.urlsplit(self.url).hostname, message)
+            self._expect(wait)
             self._stop.wait(wait)
         with self._lock:
             self._connected = False
@@ -223,6 +250,7 @@ class StreamWorker:
             for packet in self._packets(container, source):
                 if self._stop.is_set():
                     return
+                self._expect(_READ_TIMEOUT_SEC)
                 try:
                     decoded = [out for frame in packet.decode() for out in resampler.resample(frame)]
                 except av.FFmpegError as exc:

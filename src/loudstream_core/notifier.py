@@ -6,6 +6,7 @@ import re
 import smtplib
 import ssl
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from email.message import EmailMessage
@@ -21,6 +22,7 @@ _RETRY_SEC = (15, 30, 60, 120, 300)
 _AUTH_RETRY_SEC = 900       # repeating a wrong password quickly can lock the account
 _REJECTED_RETRY_SEC = (900, 1800, 3600)     # a final "no", or an unknown outcome
 _EXPIRE_SEC = 86400
+_HANGS_SEC = 900.0      # longer than sending to many recipients takes, and than the lease of claim_due
 SMTP_TIMEOUT_SEC = 15
 # Servers may scan a message before they confirm it. Giving up earlier means sending it again.
 # Must stay well below the lease of AlertStore.claim_due.
@@ -211,10 +213,12 @@ class Notifier:
     """Sends the outbox from its own thread, so a slow server never delays monitoring."""
 
     def __init__(self, store: AlertStore, config: SmtpConfig, send: Callable[..., Delivery] = deliver,
-                 poll_sec: float = 1.0, settle_sec: float = 2.0):
+                 poll_sec: float = 1.0, settle_sec: float = 2.0,
+                 clock: Callable[[], float] = time.monotonic):
         self._store, self._send = store, send
         self._config = config
         self._poll_sec, self._settle_sec = poll_sec, settle_sec
+        self._clock, self._round_began = clock, clock()
         self._error = ""
         self._pending = 0
         self._retry_now = False
@@ -238,8 +242,20 @@ class Notifier:
         self._wake.set()
 
     def start(self) -> None:
-        self._thread = threading.Thread(target=self._run, name="mail-sender", daemon=True)
+        self._stop = threading.Event()      # one per thread, so that a replaced one ends
+        self._round_began = self._clock()
+        self._thread = threading.Thread(target=self._run, args=(self._stop,), name="mail-sender", daemon=True)
         self._thread.start()
+
+    def keep_running(self) -> None:
+        """Start the thread again if an error ended it or a mail server never lets it go."""
+        if self._thread is None or self._stop.is_set():
+            return
+        dead = not self._thread.is_alive()
+        if dead or self._clock() - self._round_began > _HANGS_SEC:
+            log.error("The thread that sends email %s; starting another", "had stopped" if dead else "hangs")
+            self._stop.set()
+            self.start()
 
     def stop(self, timeout: float = 3.0) -> None:
         """Unsent mail stays on disk and is sent at the next start."""
@@ -248,8 +264,14 @@ class Notifier:
         if self._thread:
             self._thread.join(timeout)
 
-    def _run(self) -> None:
-        while not self._stop.is_set():
+    def _is_replaced(self) -> bool:
+        """The calling thread was given up; another one has the mail now."""
+        thread = threading.current_thread()
+        return thread.name == "mail-sender" and thread is not self._thread
+
+    def _run(self, stop: threading.Event) -> None:
+        while not stop.is_set():
+            self._round_began = self._clock()
             try:
                 busy = self.process_once()
             except Exception as exc:
@@ -284,6 +306,9 @@ class Notifier:
             result = self._send(cfg, recipients, subject, body, identity_of(mails))
         except Exception as exc:
             delay = retry_delay(exc, mails[0].attempts)
+            if self._is_replaced():
+                log.warning("A replaced mail thread ended: %s", describe_error(exc))
+                return False
             self._error = describe_error(exc)
             log.error("Email not sent, next try in %ds: %s", delay, self._error)
             self._store.postpone(mails, delay)

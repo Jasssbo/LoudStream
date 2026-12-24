@@ -1,10 +1,11 @@
 import smtplib
 import ssl
+import threading
 from dataclasses import replace
 from email import policy
 
 import pytest
-from fakes import CERTIFICATE, mail_server
+from fakes import CERTIFICATE, mail_server, wait_for
 
 from loudstream_core.notifier import (
     Delivery,
@@ -247,3 +248,51 @@ def test_notice_about_this_pc_is_not_counted_as_a_stream(store, clock):
     n.process_once()
     [(_, subject, body)] = send.sent
     assert "Radio: 2 notifications, now still down" in subject and "body info" in body
+
+
+def test_hanging_sender_is_replaced(store, clock):
+    """A mail server that never finishes would have ended all alerts until a restart."""
+    release, sent = threading.Event(), []
+
+    def send(cfg, recipients, subject, body, identity):
+        if not sent and not release.is_set():
+            sent.append("stuck")
+            release.wait(20)
+            raise OSError("late")
+        sent.append(subject)
+        return Delivery()
+    config = SmtpConfig(True, "h", sender="m@radio.it")
+    notifier = Notifier(store, config, send, poll_sec=0.02, settle_sec=0, clock=clock)
+    report(store)
+    notifier.start()
+    try:
+        assert wait_for(lambda: sent == ["stuck"], 3)
+        first = notifier._thread
+        notifier.keep_running()
+        assert notifier._thread is first        # slow is not stuck
+        clock.now += 3600
+        notifier.keep_running()
+        assert wait_for(lambda: sent[1:] == ["down Radio"], 3)
+        release.set()
+        first.join(3)
+        assert not first.is_alive() and notifier.health.error == ""     # its late failure does not count
+    finally:
+        release.set()
+        notifier.stop()
+
+
+def test_dead_sender_is_started_again(store, clock):
+    sent = FakeSend()
+    notifier = Notifier(store, SmtpConfig(True, "h", sender="m@radio.it"), sent, 0.02, 0, clock=clock)
+    notifier.keep_running()
+    assert notifier._thread is None             # never started
+    notifier.start()
+    notifier._stop.set()
+    notifier._thread.join(3)
+    notifier._stop.clear()                      # stands for an error that ended it
+    report(store)
+    notifier.keep_running()
+    try:
+        assert wait_for(lambda: store.pending() == 0, 3)
+    finally:
+        notifier.stop()

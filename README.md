@@ -54,6 +54,7 @@ A problem is: disconnected, connected without audio data for 10 s, or below the 
 - With a full disk, alerts continue from memory and the window shows a warning.
 - Several LoudStream instances on the same user account do not send the same alert twice.
 - If emails cannot be delivered, the window says so in red.
+- If the receiver of one stream or the email sender dies or hangs inside LoudStream, only that part is replaced. If the alert storage no longer answers, the window says so and the watchdog, if it is on, restarts LoudStream.
 
 Choose the values for your programme: 30 seconds of very quiet music is reported as silence, and a stream that alternates 40 s down and 40 s up sends an email each time.
 

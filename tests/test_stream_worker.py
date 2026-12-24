@@ -1,4 +1,5 @@
 import random
+import threading
 import time
 
 import numpy as np
@@ -198,3 +199,62 @@ def test_outages_above_the_limit_are_reported_on_time(clock, confirm):
         outage = Outage(clock, confirm + 2, 0.5, confirm).run()
         assert outage.kinds == [EventKind.DOWN, EventKind.RECOVERED]
         assert any(confirm <= at <= confirm + 1.5 for at in outage.attempts)
+
+
+# ── threads that die or hang ─────────────────────────────────────────────────
+def test_dead_thread_is_noticed_and_replaced_with_its_history(station, monkeypatch):
+    worker = StreamWorker(station.url, Settings())
+    assert worker.failure == ""                 # not started yet
+    worker.start()
+    assert wait_for(lambda: worker.reading().loud_total > 0.5)
+    assert worker.failure == ""
+
+    class Fatal(BaseException):
+        pass
+
+    def die(*args):
+        raise Fatal
+    monkeypatch.setattr(threading, "excepthook", lambda args: None)
+    monkeypatch.setattr(worker, "process", die)
+    worker._thread.join(5)
+    assert worker.failure == "stopped"
+
+    before = worker.reading()
+    new = worker.replacement()
+    after = new.reading()
+    assert (after.last_audio, after.loud_total) == (before.last_audio, before.loud_total)
+    assert not after.connected and "started again" in new.error
+    new.start()
+    try:
+        assert wait_for(lambda: new.reading().loud_total > before.loud_total and new.error == "")
+    finally:
+        new.stop()
+        new.join(5)
+
+
+def test_hanging_thread_is_noticed_but_not_a_long_pause(clock):
+    entered, release = threading.Event(), threading.Event()
+
+    def hang(*args, **kwargs):
+        entered.set()
+        release.wait(20)
+        raise OSError("refused")
+    worker = StreamWorker("http://x", Settings(), clock=clock, open_stream=hang)
+    worker._retry.wait_after = lambda *args: 300
+    worker.start()
+    try:
+        assert entered.wait(3)
+        clock.now += 30
+        assert worker.failure == ""             # connecting may take a while
+        clock.now += 300
+        assert worker.failure == "hangs"
+        release.set()
+        assert wait_for(lambda: worker.error, 3)
+        assert wait_for(lambda: worker.failure == "", 3)
+        clock.now += 299                        # the pause before the next attempt
+        assert worker.failure == ""
+    finally:
+        release.set()
+        worker.stop()
+        worker.join(5)
+    assert worker.failure == ""                 # ended on purpose

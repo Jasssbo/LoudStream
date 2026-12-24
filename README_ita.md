@@ -54,6 +54,7 @@ Se chiudi LoudStream di persona, si chiude anche il guardiano, e restano chiusi 
 - Con il disco pieno gli allarmi continuano dalla memoria e la finestra mostra un avviso.
 - Più istanze di LoudStream dello stesso utente non inviano due volte lo stesso allarme.
 - Se le email non partono, la finestra lo segnala in rosso.
+- Se dentro LoudStream muore o si blocca la ricezione di uno stream o l'invio delle email, viene sostituita solo quella parte. Se l'archivio degli allarmi non risponde più, la finestra lo segnala e il guardiano, se attivo, riavvia LoudStream.
 
 Scegli i valori adatti al tuo programma: 30 secondi di musica molto piano vengono segnalati come silenzio, e uno stream che alterna 40 s fermo e 40 s attivo invia un'email ogni volta.
 

@@ -26,9 +26,16 @@ class FakeWorker:
     def __init__(self, url, settings):
         self.url, self.settings, self.error = url, settings, ""
         self.connected, self.last_audio, self.loud, self.failed_at = False, None, 0.0, None
+        self.failure, self.stopped, self.replaced = "", False, 0
 
     def start(self, delay=0.0): pass
-    def stop(self): pass
+    def stop(self): self.stopped = True
+
+    def replacement(self):
+        new = FakeWorker(self.url, self.settings)
+        new.last_audio, new.loud, new.replaced = self.last_audio, self.loud, self.replaced + 1
+        return new
+
     def reading(self): return Reading(self.connected, self.last_audio, 0.0, self.loud, self.failed_at)
 
 
@@ -366,3 +373,80 @@ def test_stuck_monitoring_is_noticed(rig):
     assert rig.monitor.is_running
     rig.monitor._clock.now += 30        # no round in this time
     assert not rig.monitor.is_running
+
+
+# ── threads that die or hang ─────────────────────────────────────────────────
+def current(rig):
+    [stream] = rig.monitor._streams.values()
+    rig.workers = {stream.url: stream.worker}
+    return stream.worker
+
+
+def test_dead_receiver_is_replaced_without_an_alert(rig):
+    """It stayed dead before: the stream was reported down until LoudStream was restarted."""
+    rig.monitor.add("http://a/1", "A")
+    rig.run(3600)
+    old = current(rig)
+    old.failure = "stopped"
+    rig.run(1)
+    assert old.stopped and current(rig).replaced == 1
+    rig.run(120)
+    assert rig.sent == [] and current(rig).replaced == 1
+
+
+def test_hanging_receiver_is_replaced_only_if_it_stays_so(rig):
+    """After the PC was asleep every receiver looks late for a moment."""
+    rig.monitor.add("http://a/1", "A")
+    rig.run(60)
+    current(rig).failure = "hangs"
+    rig.run(20)
+    current(rig).failure = ""
+    rig.run(60)
+    assert current(rig).replaced == 0
+    current(rig).failure = "hangs"
+    rig.run(35)
+    assert current(rig).replaced == 1
+
+
+def test_receiver_that_keeps_dying_is_replaced_ever_more_rarely(rig):
+    """A thread that hangs cannot be ended, so replacements must not pile up."""
+    rig.monitor.add("http://a/1", "A")
+    for _ in range(3600 * 2):
+        current(rig).failure = "stopped"
+        rig.clock.now += 0.5
+        rig.monitor.tick()
+    assert 4 <= current(rig).replaced <= 9
+
+
+def test_removed_stream_is_not_replaced(rig):
+    sid = rig.monitor.add("http://a/1", "A")
+    rig.run(10)
+    [stream] = rig.monitor._streams.values()
+    stream.worker.failure = "stopped"
+    rig.monitor.remove(sid)
+    worker = stream.worker
+    rig.monitor._keep_receiving(stream)
+    assert stream.worker is worker
+
+
+def test_unexpected_error_does_not_end_the_monitor_thread(rig, monkeypatch):
+    rounds = []
+
+    def broken():
+        rounds.append(1)
+        raise RuntimeError("bug")
+    monkeypatch.setattr("loudstream_core.monitor.TICK_SEC", 0.01)
+    monkeypatch.setattr(rig.monitor, "_forget_removed", lambda at_once=False: None if at_once else broken())
+    rig.monitor.start()
+    try:
+        assert wait_for(lambda: len(rounds) > 3, 5)
+    finally:
+        rig.monitor.stop()
+
+
+def test_storage_that_does_not_answer_is_shown_and_left_to_the_watchdog(rig, monkeypatch):
+    rig.run(1)
+    assert rig.monitor.is_running and rig.monitor.health.error == ""
+    monkeypatch.setattr(type(rig.monitor._queue), "hangs", True)
+    assert not rig.monitor.is_running
+    assert "storage" in rig.monitor.health.error
