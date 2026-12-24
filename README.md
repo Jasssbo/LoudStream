@@ -40,6 +40,7 @@ A problem is: disconnected, connected without audio data for 10 s, or below the 
 - An outage shorter than the limit is not reported, even if it ended between two connection attempts.
 - Servers are treated with care. A refused stream (wrong login, not found) is retried quickly at first, then at most every 5 minutes; a `Retry-After` request is followed for up to 5 minutes. So a corrected stream can take 5 minutes to be noticed.
 - LoudStream identifies itself as `LoudStream/<version>`, so a station can leave it out of its audience figures. Each stream uses one listener connection and its full bitrate.
+- The certificate of an HTTPS stream must be valid: an expired, self-signed or wrong one is reported as "disconnected", with the reason. A private certificate authority must be installed in the system. For HLS this covers the playlist, not the audio segments.
 - With a full disk, alerts continue from memory and the window shows a warning.
 - Several LoudStream instances on the same user account do not send the same alert twice.
 - If emails cannot be delivered, the window says so in red.

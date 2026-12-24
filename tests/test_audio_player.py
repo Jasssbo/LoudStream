@@ -72,3 +72,11 @@ def test_command_uses_the_probing_settings():
     assert command[command.index("-analyzeduration") + 1] == "700000"
     assert command[-1] == "http://x.test/a"
     assert "LoudStream/" in command[command.index("-user_agent") + 1]
+
+
+def test_certificates_are_verified_for_https_only():
+    """ffplay refuses to start if an address does not use one of its options."""
+    def command(url): return AudioPlayer(url, 1, 2)._command()
+    secure = command("https://x.test/a")
+    assert secure[secure.index("-tls_verify") + 1] == "1"
+    assert "-tls_verify" not in command("http://x.test/a")

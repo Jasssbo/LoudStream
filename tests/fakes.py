@@ -4,10 +4,12 @@ import email
 import http.server
 import io
 import socket
+import ssl
 import threading
 import time
 import wave
 from email import policy
+from pathlib import Path
 
 import av
 import numpy as np
@@ -128,6 +130,7 @@ def station():
 
 
 RATE = 44100
+CERTIFICATE = Path(__file__).with_name("localhost.pem")     # self-signed, for tests only
 
 
 def encode(codec, container, loud, quiet=0.0, start=0):
@@ -148,10 +151,10 @@ def encode(codec, container, loud, quiet=0.0, start=0):
 
 @pytest.fixture
 def serve():
-    """Start an HTTP server from a function that answers one GET request."""
+    """Start an HTTP(S) server from a function that answers one GET request."""
     servers = []
 
-    def start(answer):
+    def start(answer, https=False):
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 try:
@@ -163,9 +166,14 @@ def serve():
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         server.daemon_threads = True
+        if https:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(CERTIFICATE)
+            server.socket = context.wrap_socket(
+                server.socket, server_side=True, do_handshake_on_connect=False)
         servers.append(server)
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        return f"http://127.0.0.1:{server.server_port}"
+        return f"https://localhost:{server.server_port}" if https else f"http://127.0.0.1:{server.server_port}"
     yield start
     for server in servers:
         server.shutdown()

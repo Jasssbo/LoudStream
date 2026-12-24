@@ -20,6 +20,7 @@ from .analyzer import FLOOR_LUFS, AudioAnalyzer
 from .privacy import hide_login
 from .retry_policy import USER_AGENT, RetryPolicy
 from .settings import Settings
+from .tls import certificate_problem, ffmpeg_options
 
 log = logging.getLogger(__name__)
 
@@ -157,6 +158,7 @@ class StreamWorker:
     # ── connection ───────────────────────────────────────────────────────────
     def _run(self, delay: float) -> None:
         logged = ""
+        asked_about = certificate = ""      # ask the server once per kind of error, not per retry
         self._stop.wait(delay)
         started = self._clock()
         while not self._stop.is_set():
@@ -166,6 +168,13 @@ class StreamWorker:
                 message = "The server ended the stream"
             except Exception as exc:
                 error, message = exc, hide_login(str(exc)) or type(exc).__name__
+                if self._live_since is not None:
+                    asked_about = ""
+                elif self.url.lower().startswith("https:") and not isinstance(
+                        exc, (av.HTTPClientError, av.HTTPServerError)):
+                    if message != asked_about:
+                        asked_about, certificate = message, certificate_problem(self.url)
+                    message = certificate or message
             if self._stop.is_set():
                 break
             now = self._clock()
@@ -195,7 +204,7 @@ class StreamWorker:
         cfg = self.settings
         try:
             container = self._open(self.url, timeout=(_OPEN_TIMEOUT_SEC, _READ_TIMEOUT_SEC), options={
-                **_STREAM_OPTIONS, "probesize": str(cfg.probesize),
+                **_STREAM_OPTIONS, **ffmpeg_options(), "probesize": str(cfg.probesize),
                 "analyzeduration": str(cfg.analyzeduration)})
         except av.ExitError as exc:
             raise TimeoutError("No audio stream found in time") from exc

@@ -9,6 +9,7 @@ import time
 from PyQt6.QtCore import QObject, pyqtSignal
 
 from loudstream_core.retry_policy import USER_AGENT
+from loudstream_core.tls import ffmpeg_options
 
 from .platform_windows import IS_WINDOWS, assign_to_job
 from .runtime import BACKGROUND, find_binary
@@ -85,12 +86,15 @@ class AudioPlayer(QObject):
                 pass  # ended in the meantime
 
     def _command(self) -> list[str]:
+        # ffplay does not start if the address has no use for an option
+        tls = ffmpeg_options() if self.url.lower().startswith("https:") else {}
         return [find_binary("ffplay") or "ffplay", "-nodisp", "-user_agent", USER_AGENT,
                 "-protocol_whitelist", "http,https,tcp,tls,crypto,data",
                 "-fflags", "+nobuffer+flush_packets", "-flags", "low_delay",
                 "-probesize", str(self._probesize), "-analyzeduration", str(self._analyzeduration),
                 "-timeout", "15000000", "-rw_timeout", "15000000",
                 "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+                *(part for name, value in tls.items() for part in (f"-{name}", value)),
                 "-vn", self.url]
 
     def _run(self) -> None:
