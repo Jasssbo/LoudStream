@@ -9,6 +9,8 @@ Mostra forma d'onda, spettro, loudness short-term e correlazione stereo di ogni 
 ![Platform](https://img.shields.io/badge/Platform-Linux-lightgrey.svg)
 ![License](https://img.shields.io/badge/License-GPLv3-blue.svg)
 
+**[Guida rapida](docs/GUIDE_ita.md)** · [Elenco delle versioni](CHANGELOG.md) · [Sicurezza](SECURITY.md) (in inglese)
+
 ---
 
 ## Funzionalità

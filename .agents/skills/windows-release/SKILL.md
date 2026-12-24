@@ -5,7 +5,7 @@ description: Build and check the Windows executable and installer. Use when chan
 
 # Windows release
 
-1. Set the same version in `src/loudstream_core/__init__.py`, `pyproject.toml` and `Windows/installer.iss`, and in the README badges.
+1. Set the same version in `src/loudstream_core/__init__.py`, `pyproject.toml` and `Windows/installer.iss`, and in the README badges. Put the release date in `CHANGELOG.md`.
 2. CI is green. Its job `windows-installer` builds the installer, installs it and runs `tests/test_packaged.py`.
 3. Publish the `LoudStream_installer` artifact of that run. To build by hand: `pip install -r requirements-dev.txt -r Windows/requirements-build.txt`, then `cd Windows && pyinstaller LoudStream.spec`.
 4. The package has no personal files: only `standards.json` and `Default.csv` under `customization`. The spec lists them one by one for this reason.

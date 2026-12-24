@@ -62,6 +62,7 @@ The GUI is being moved from `src/LoudStream.py` into `src/loudstream_gui/`. New 
 7. Every alert or email fix starts with a test that fails without it.
 8. Never log or print passwords. Tests never touch the real keyring or user folder (`tests/conftest.py`).
 9. A number or feature in the README needs a test or a source. Update `README_ita.md` as well.
+   A change that users notice goes into `CHANGELOG.md`, a changed label also into `docs/GUIDE.md` and `GUIDE_ita.md`.
 10. Code, comments and UI text are in English.
 11. No third-party services: only the streams, the user's mail server and the user's own machines.
 12. A release that adds, renames, removes or redefines a setting raises `settings.VERSION`. All but an added one need a conversion with a test.

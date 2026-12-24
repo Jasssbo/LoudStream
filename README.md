@@ -9,6 +9,8 @@ It shows waveform, spectrum, short-term loudness and stereo correlation for each
 ![Platform](https://img.shields.io/badge/Platform-Linux-lightgrey.svg)
 ![License](https://img.shields.io/badge/License-GPLv3-blue.svg)
 
+**[Quick guide](docs/GUIDE.md)** · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
+
 ---
 
 ## Features
