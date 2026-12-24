@@ -1,7 +1,10 @@
 import smtplib
+import ssl
+from dataclasses import replace
 from email import policy
 
 import pytest
+from fakes import CERTIFICATE, mail_server
 
 from loudstream_core.notifier import (
     Delivery,
@@ -76,6 +79,19 @@ def test_wrong_password_is_an_error(server):
         deliver(bad, ["a@x.it"], "s", "b")
     good = SmtpConfig(True, cfg.host, cfg.port, "none", "user", "m@radio.it", "right")
     assert deliver(good, ["a@x.it"], "s", "b") == Delivery()
+
+
+@pytest.mark.parametrize("security", ["ssl", "starttls"])
+def test_encrypted_mail_with_a_login(monkeypatch, security):
+    with mail_server(security) as (box, cfg):
+        cfg = replace(cfg, user="me", password="right")
+        with pytest.raises(ssl.SSLCertVerificationError):       # nobody vouches for this server
+            deliver(cfg, ["a@x.it"], "s", "b")
+        monkeypatch.setenv("SSL_CERT_FILE", str(CERTIFICATE))
+        assert deliver(cfg, ["a@x.it"], "s", "b").refused == {}
+        with pytest.raises(smtplib.SMTPAuthenticationError):
+            deliver(replace(cfg, password="wrong"), ["a@x.it"], "s", "b")
+    assert len(box.messages) == 1
 
 
 def test_username_that_is_no_address_needs_a_from():

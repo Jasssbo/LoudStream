@@ -9,8 +9,9 @@ from pathlib import Path
 
 import av
 import pytest
-from fakes import wait_for
+from fakes import CERTIFICATE, mail_server, wait_for
 
+from loudstream_core import secrets
 from loudstream_core.tls import ffmpeg_options
 
 EXE = os.environ.get("LOUDSTREAM_EXE", "")
@@ -19,13 +20,25 @@ pytestmark = pytest.mark.skipif(not EXE, reason="LOUDSTREAM_EXE is not set")
 VALID = "https://github.com/"       # any site with a certificate from a public authority
 
 
-def test_outage_reaches_the_inbox(station, server, tmp_path):
-    box, cfg = server
+@pytest.mark.parametrize("security", ["ssl", "starttls"])
+def test_outage_reaches_the_inbox(station, tmp_path, monkeypatch, security):
+    """With encryption, a login and, on Windows, a password that only this user can decrypt."""
+    monkeypatch.setenv("SSL_CERT_FILE", str(CERTIFICATE))
+    with mail_server(security) as (box, cfg):
+        check_outage(station, box, cfg, tmp_path)
+
+
+def check_outage(station, box, cfg, tmp_path):
+    password = "right"
+    if sys.platform == "win32":
+        password = secrets.protect(password)
+        assert password.startswith("dpapi:")
     home = tmp_path / "home"
     (home / "presets").mkdir(parents=True)
     (home / "presets" / "Default.csv").write_text(f"name;url;email\nRadio;{station.url};tech@radio.it\n")
     (home / "settings.json").write_text(json.dumps({
-        "smtp_enabled": True, "smtp_host": cfg.host, "smtp_port": cfg.port, "smtp_security": "none",
+        "smtp_enabled": True, "smtp_host": cfg.host, "smtp_port": cfg.port,
+        "smtp_security": cfg.security, "smtp_user": "monitor", "smtp_pass": password,
         "smtp_from": "m@radio.it", "alert_confirm_seconds": 10}))
     env = dict(os.environ)
     if sys.platform == "win32":

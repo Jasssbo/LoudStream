@@ -1,5 +1,6 @@
 """Local stand-ins for the outside world: a radio station and a mail server."""
 
+import contextlib
 import email
 import http.server
 import io
@@ -106,11 +107,17 @@ class Mailbox:
         return "221 Bye"
 
 
-@pytest.fixture
-def server():
-    box = Mailbox()
+@contextlib.contextmanager
+def mail_server(security="none"):
+    """A mail server and the settings to reach it. Encrypted ones use CERTIFICATE."""
+    box, context = Mailbox(), None
+    if security != "none":
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(CERTIFICATE)
     controller = Controller(
         box, hostname="127.0.0.1", port=0, auth_require_tls=False,
+        ssl_context=context if security == "ssl" else None,
+        tls_context=context if security == "starttls" else None, require_starttls=security == "starttls",
         authenticator=lambda s, ses, env, mech, data: AuthResult(
             success=data.password == b"right", handled=False))
     # aiosmtpd needs a fixed port to probe itself; ask the system for a free one.
@@ -118,8 +125,17 @@ def server():
         s.bind(("127.0.0.1", 0))
         controller.port = s.getsockname()[1]
     controller.start()
-    yield box, SmtpConfig(True, "127.0.0.1", controller.port, "none", sender="monitor@radio.it")
-    controller.stop()
+    host = "127.0.0.1" if security == "none" else "localhost"       # the name in the certificate
+    try:
+        yield box, SmtpConfig(True, host, controller.port, security, sender="monitor@radio.it")
+    finally:
+        controller.stop()
+
+
+@pytest.fixture
+def server():
+    with mail_server() as running:
+        yield running
 
 
 @pytest.fixture
