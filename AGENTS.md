@@ -33,6 +33,7 @@ Everything except the GUI is in `src/loudstream_core/`. Each module has one job 
 | `autostart` | the Windows task that keeps the watchdog running |
 | `store_queue` | writes to `store` in its own thread; monitor and window never wait for the disk |
 | `settings`, `secrets`, `presets` | user files |
+| `usage` | record memory, threads and handles, and judge such a record |
 | `standards` | metering standards: good, borderline or bad values |
 | `monitor` | the only module that knows the others |
 

@@ -15,6 +15,7 @@ from fakes import CERTIFICATE, mail_server, wait_for
 from loudstream_core import autostart, secrets
 from loudstream_core.heartbeat import read_beat
 from loudstream_core.tls import ffmpeg_options
+from loudstream_core.usage import read_rows
 
 EXE = os.environ.get("LOUDSTREAM_EXE", "")
 pytestmark = pytest.mark.skipif(not EXE, reason="LOUDSTREAM_EXE is not set")
@@ -62,6 +63,7 @@ def check_outage(station, box, cfg, tmp_path):
         print(text)
     assert "DOWN" in box.messages[0][1]["Subject"] and "RECOVERED" in box.messages[1][1]["Subject"]
     assert "Traceback" not in text and "ffplay not found" not in text
+    assert read_rows(home / "logs" / "usage.csv")[0][0].memory_mb > 20
 
 
 def test_no_personal_files_are_shipped():

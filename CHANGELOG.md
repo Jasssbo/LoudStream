@@ -17,6 +17,7 @@ What changes for the people who use LoudStream. The newest version is first.
 - Emails wait on disk until the mail server accepts them, for up to 24 hours. The window says in red if they fail.
 - One email instead of one for each station if the monitoring PC has lost its connection.
 - Every preset row that cannot be used is reported.
+- Memory and threads are recorded every 10 minutes in `logs\usage.csv`, to check long operation.
 - The window and the emails give the reason why a stream is down.
 
 ### Fixed

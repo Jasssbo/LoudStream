@@ -20,3 +20,7 @@ description: Build and check the Windows executable and installer. Use when chan
 - Turn on "Keep LoudStream running". End `LoudStream.exe` in the Task Manager: it is back within two minutes, with one email. Close the window: it stays closed. Restart Windows: it is back after login.
 - With that option on, install again over it and then uninstall: no `LoudStream watchdog` task and no process is left.
 - Log files: `%LOCALAPPDATA%\LoudStream\logs\loudstream.log` and `watchdog.log`.
+
+## Endurance test
+Run the release candidate for 7 days with the real streams. Then copy `logs\usage.csv` and run
+`python -m loudstream_core.usage path/to/usage.csv` in `src/`. It names restarts, gaps and growing memory, threads or handles.

@@ -37,7 +37,7 @@ import threading
 import time
 from pathlib import Path
 
-from loudstream_core import __version__, autostart
+from loudstream_core import __version__, autostart, usage
 from loudstream_core.heartbeat import Heartbeat, login_session
 from loudstream_core.monitor import Monitor, smtp_config
 from loudstream_core.notifier import Notifier
@@ -126,6 +126,14 @@ class MainWindow(QMainWindow):
         self._timer = QTimer()
         self._timer.timeout.connect(self._refresh_all)
         self._timer.start(self._settings.refresh_ms)
+
+        # From the window on purpose: missing rows then show that it did not react
+        self._usage_log = usage.UsageLog(data_dir / "logs" / "usage.csv")
+        self._recording = None
+        self._usage_timer = QTimer()
+        self._usage_timer.timeout.connect(self._record_usage)
+        self._usage_timer.start(usage.EVERY_SEC * 1000)
+        QTimer.singleShot(0, self._record_usage)
 
         # ── Windows session notifications ──────────────────────
         # Redraw waveforms after unlocking the screen or waking up
@@ -790,6 +798,15 @@ class MainWindow(QMainWindow):
     def _on_session_kept(self):
         self._session_ending = False    # another program prevented the shutdown
 
+    def _record_usage(self):
+        if self._recording and not self._recording.done():
+            return      # the disk does not answer; do not occupy another thread
+        snapshots = [self._monitor.snapshot(card.stream_id) for card in self._cards]
+        fine = sum(s is not None and s.problem is None for s in snapshots)
+        health = self._monitor.health
+        self._recording = BACKGROUND.submit(
+            self._usage_log.write, len(snapshots), fine, health.pending, not health.error)
+
     def _show_mail_status(self):
         health = self._monitor.health
         if health.error:
@@ -880,6 +897,7 @@ class MainWindow(QMainWindow):
                 pass
         
         self._timer.stop()
+        self._usage_timer.stop()
         self._stop_listening()
         self._monitor.stop()
         # Last safety net: no ffplay may outlive the window

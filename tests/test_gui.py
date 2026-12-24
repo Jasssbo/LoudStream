@@ -17,6 +17,7 @@ from loudstream_core.monitor import Monitor, smtp_config  # noqa: E402
 from loudstream_core.notifier import Notifier  # noqa: E402
 from loudstream_core.settings import Settings, SettingsStore  # noqa: E402
 from loudstream_core.store import AlertStore  # noqa: E402
+from loudstream_core.usage import read_rows  # noqa: E402
 from loudstream_gui.theme import RED  # noqa: E402
 
 
@@ -63,6 +64,10 @@ def test_outage_reaches_the_inbox_and_the_screen(app, make_window, station, serv
     [card] = w._cards
     assert until(app, lambda: card._state is State.UP and card._lufs_label.text().startswith("LUFS"))
     assert "ON" in w._mail_status.text()
+
+    w._record_usage()
+    assert until(app, lambda: [(x.streams, x.streams_ok, x.email_ok)
+                               for x in read_rows(tmp_path / "logs" / "usage.csv")[0]][1:] == [(1, 1, 1)])
 
     station.mode = "silence"
     assert until(app, lambda: "SILENCE" in card._lufs_label.text())
