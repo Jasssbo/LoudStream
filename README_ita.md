@@ -118,7 +118,7 @@ Il modo più rapido e immediato per installare LoudStream su Windows.
 2. Esegui l'installer e completa il wizard di installazione.
 
 3. L'applicazione verrà installata con:
-   - Binari FFmpeg integrati (`ffmpeg.exe` e `ffplay.exe`) e runtime Python con librerie PyQt6, numpy e pyqtgraph per la renderizzazione grafica.
+   - `ffplay.exe` integrato (da FFmpeg) e runtime Python con librerie PyQt6, numpy e pyqtgraph per la renderizzazione grafica.
    - Collegamento sul Desktop (opzionale).
    - Collegamento nel Menu Start (opzionale).
    - Disinstallazione automatica tramite `uninstall.exe` nella cartella `C:\Program Files\LoudStream`
@@ -193,7 +193,7 @@ Dipendenze principali contenute in [`src/requirements.txt`](src/requirements.txt
 È possibile compilare l'eseguibile sia dalla cartella `Windows/` che direttamente dalla root del progetto:
 
 ```powershell
-pip install pyinstaller
+pip install -r src/requirements.txt -r Windows/requirements-build.txt
 
 # Crea l'eseguibile dalla directory Windows
 cd Windows && pyinstaller LoudStream.spec
@@ -207,7 +207,7 @@ L'eseguibile compilato verrà salvato in `dist/LoudStream/LoudStream.exe`. Lo sc
 ### Creazione dell'Installer con Inno Setup (Opzionale)
 
 1. Installa [Inno Setup](https://jrsoftware.org/isinfo.php).
-2. Assicurati che la cartella includa `Windows/dist/LoudStream/` e `Windows/ffmpeg_bin/` con `ffmpeg.exe` e `ffplay.exe`.
+2. Dopo la build qui sopra, esegui `python Windows/prepare_build.py`. Scarica `ffplay.exe` (build di [gyan.dev](https://www.gyan.dev/ffmpeg/builds/), versione e checksum fissati) e raccoglie le licenze.
 3. Compila con:
 
 ```powershell
@@ -233,6 +233,8 @@ L'installer autoinstallante verrà generato in `Windows/Output/`.
 
 Questo progetto è distribuito con licenza **GNU General Public License v3.0 (GPLv3)**. Consulta il file [LICENSE](LICENSE) per tutti i dettagli.  
 Software libero: puoi redistribuirlo e/o modificarlo secondo i termini della GNU General Public License pubblicata dalla Free Software Foundation.
+
+L'installer Windows contiene anche `ffplay` (GPLv3), Python, Qt e altre librerie. Licenze e sorgenti sono elencati nella cartella `licenses` del programma installato.
 
 ---
 

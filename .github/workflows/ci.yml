@@ -15,8 +15,11 @@ jobs:
     env:
       QT_QPA_PLATFORM: offscreen
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      # Actions are pinned to a commit: a tag can be moved to other code
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -25,3 +28,47 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: ruff check .
       - run: pytest
+
+  vulnerabilities:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install pip-audit==2.10.1
+      - run: pip-audit -r src/requirements.txt
+
+  windows-installer:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements-dev.txt -r Windows/requirements-build.txt
+      - run: python Windows/prepare_build.py
+      - run: pyinstaller --distpath Windows/dist --workpath Windows/build Windows/LoudStream.spec
+      - run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp Windows\installer.iss'
+      - name: Install
+        run: |
+          $options = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$env:RUNNER_TEMP\LoudStream"
+          $setup = Start-Process Windows\Output\LoudStream_installer.exe -ArgumentList $options -Wait -PassThru
+          exit $setup.ExitCode
+      - name: Test the installed program
+        run: pytest tests/test_packaged.py
+        env:
+          LOUDSTREAM_EXE: ${{ runner.temp }}\LoudStream\LoudStream.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: LoudStream_installer
+          path: Windows/Output/LoudStream_installer.exe
+          if-no-files-found: error
+          retention-days: 14

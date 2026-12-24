@@ -12,6 +12,7 @@
 #/Windows/ffmpeg_bin/ffmpeg.exe
 #/Windows/ffmpeg_bin/ffplay.exe
 /Windows/ffmpeg_bin/*
+/Windows/licenses/
 /Windows/ffmpeg_bin/LICENSE
 src/customization/presets/*.csv
 !src/customization/presets/Default.csv

@@ -65,12 +65,16 @@ Name: "startmenuicon"; Description: "{cm:CreateStartMenu}"; GroupDescription: "{
 [Files]
 Source: "{#SourceApp}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceApp}\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "{#SourceFfmpeg}\ffmpeg.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceFfmpeg}\ffplay.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourcePath}licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceIcons}\LoudStream.ico"; DestDir: "{app}\icons"; Flags: ignoreversion
 ; Read-only defaults. User data lives in %LOCALAPPDATA%\LoudStream (v1.1 data here is copied there once)
 Source: "{#SourcePath}..\src\customization\metering_standards\*"; DestDir: "{app}\customization\metering_standards"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourcePath}..\src\customization\presets\Default.csv"; DestDir: "{app}\customization\presets"; Flags: onlyifdoesntexist
+
+[InstallDelete]
+; Installed by version 1.1, no longer used
+Type: files; Name: "{app}\ffmpeg.exe"
 
 [Dirs]
 Name: "{app}\customization"

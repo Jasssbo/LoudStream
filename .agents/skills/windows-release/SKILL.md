@@ -6,10 +6,11 @@ description: Build and check the Windows executable and installer. Use when chan
 # Windows release
 
 1. Set the same version in `src/loudstream_core/__init__.py`, `pyproject.toml` and `Windows/installer.iss`, and in the README badges.
-2. CI is green on Windows and Linux.
-3. `cd Windows && pyinstaller LoudStream.spec`
-4. Check that `dist/LoudStream` has no personal files: only `standards.json` and `Default.csv` under `customization`. The spec lists them one by one for this reason.
-5. Put `ffmpeg.exe` and `ffplay.exe` in `Windows/ffmpeg_bin`, then `iscc Windows/installer.iss`.
+2. CI is green. Its job `windows-installer` builds the installer, installs it and runs `tests/test_packaged.py`.
+3. Publish the `LoudStream_installer` artifact of that run. To build by hand: `pip install -r requirements-dev.txt -r Windows/requirements-build.txt`, then `cd Windows && pyinstaller LoudStream.spec`.
+4. The package has no personal files: only `standards.json` and `Default.csv` under `customization`. The spec lists them one by one for this reason.
+5. By hand: `python Windows/prepare_build.py` (fetches `ffplay.exe` by checksum, collects the licences), then `iscc Windows/installer.iss`.
+6. Attach the FFmpeg source named in `licenses/THIRD-PARTY.txt` to the release: ffplay is GPL.
 
 ## Check on a real Windows PC
 - Clean install, and upgrade over the previous version: presets and settings appear in `%LOCALAPPDATA%\LoudStream`.

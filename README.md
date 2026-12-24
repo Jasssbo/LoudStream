@@ -118,7 +118,7 @@ The easiest way to install LoudStream on Windows.
 2. Run the installer and follow the setup wizard.
 
 3. The application will be installed with:
-   - Bundled FFmpeg (`ffmpeg.exe` and `ffplay.exe`) and Python with Qt6 libraries for GUI, numpy/pyqtgraph for waveform and spectrum rendering.
+   - Bundled `ffplay.exe` (from FFmpeg) and Python with Qt6 libraries for GUI, numpy/pyqtgraph for waveform and spectrum rendering.
    - Desktop shortcut (optional).
    - Start Menu shortcut (optional).
    - Automatic uninstaller via `uninstall.exe` in folder: `C:\Program Files\LoudStream`
@@ -195,7 +195,7 @@ You can build the executable from either the `Windows/` folder or the repository
 
 ```powershell
 # On Windows PowerShell
-pip install pyinstaller
+pip install -r src/requirements.txt -r Windows/requirements-build.txt
 
 # Run the build from the Windows directory
 cd Windows && pyinstaller LoudStream.spec
@@ -208,7 +208,7 @@ The executable will be generated in `dist/LoudStream/LoudStream.exe`. Inno Setup
 ### Creating the Windows Installer with Inno Setup (Optional)
 
 1. Install [Inno Setup](https://jrsoftware.org/isinfo.php).
-2. Ensure the directory layout contains `Windows/dist/LoudStream/` and `Windows/ffmpeg_bin/` (`ffmpeg.exe`, `ffplay.exe`).
+2. After the build above, run `python Windows/prepare_build.py`. It downloads `ffplay.exe` ([gyan.dev](https://www.gyan.dev/ffmpeg/builds/) build, fixed version and checksum) and collects the licenses.
 3. Compile with:
 
 ```powershell
@@ -234,6 +234,8 @@ The installer will be generated in `Windows/Output/`.
 
 This project is distributed under the **GNU General Public License v3.0 (GPLv3)**. See the [LICENSE](LICENSE) file for details.  
 Free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation.
+
+The Windows installer also contains `ffplay` (GPLv3), Python, Qt and other libraries. Their licenses and sources are listed in the `licenses` folder of the installed program.
 
 ---
 

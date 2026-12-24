@@ -65,6 +65,7 @@ pip install -r requirements-dev.txt
 ruff check .
 pytest --ignore=tests/test_gui.py   # about 2 min; tests/test_field_failures.py is half of it
 pytest tests/test_gui.py            # about 60 s, real window, stream and mail server
+LOUDSTREAM_EXE=path/to/LoudStream pytest tests/test_packaged.py   # the built program; CI runs it on Windows
 LOUDSTREAM_HOME=/tmp/ls python src/LoudStream.py   # run without touching your real settings
 ```
 

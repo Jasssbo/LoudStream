@@ -1,3 +1,4 @@
+import os
 import sys
 import types
 
@@ -30,3 +31,14 @@ class Clock:
 @pytest.fixture
 def clock():
     return Clock()
+
+
+def pytest_terminal_summary(terminalreporter):
+    """On GitHub, show each failure on the page of the run: its log is visible to the owner only."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    for report in terminalreporter.stats.get("failed", []) + terminalreporter.stats.get("error", []):
+        text = f"{report.nodeid}\n{report.longreprtext[-3000:]}"
+        for char, code in (("%", "%25"), ("\r", "%0D"), ("\n", "%0A")):
+            text = text.replace(char, code)
+        terminalreporter.write_line(f"::error title=Test failed::{text}")
