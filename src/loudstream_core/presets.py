@@ -10,7 +10,7 @@ from .notifier import split_recipients
 from .privacy import hide_secrets
 from .settings import write_atomic
 
-MAX_STREAMS = 16
+MAX_STREAMS = 124
 _FORMULA = ("=", "+", "-", "@", "\t", "\r")
 
 
@@ -87,6 +87,14 @@ def load_preset(path: Path, limit: int = MAX_STREAMS, already: frozenset[str] = 
             seen.add(url)
             report.streams.append(PresetStream(name, url, email))
     return report
+
+
+def find_preset(folder: Path, name: str) -> Path | None:
+    """Accept a file path or the name of a preset, ignoring case and extension."""
+    if Path(name).is_file():
+        return Path(name)
+    wanted = name.lower().removesuffix(".csv")
+    return next((f for f in sorted(folder.glob("*.csv")) if f.stem.lower() == wanted), None)
 
 
 def save_preset(path: Path, streams: list[PresetStream]) -> None:

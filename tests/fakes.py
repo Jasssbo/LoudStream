@@ -39,6 +39,7 @@ class Station:
 
     def __init__(self):
         self.mode, self.connections = "tone", 0
+        self.listeners = 0      # connected right now
         station = self
         head, tone, quiet = wav(0.1)[:44], wav(0.1)[44:], wav(0.0)[44:]
 
@@ -51,6 +52,7 @@ class Station:
                 self.send_header("Content-Type", "audio/wav")
                 self.end_headers()
                 step = 44100 * 4 // 20
+                station.listeners += 1
                 try:
                     self.wfile.write(head)
                     i = 0
@@ -63,6 +65,8 @@ class Station:
                         time.sleep(0.05 if i > 40 else 0)
                 except OSError:
                     pass
+                finally:
+                    station.listeners -= 1
 
             def log_message(self, *args): pass
 

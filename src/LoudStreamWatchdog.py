@@ -5,22 +5,19 @@ Installed as LoudStreamWatchdog.exe and started by the Windows Task Scheduler.
 
 import logging
 import logging.handlers
-import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+from loudstream_core import launch
 from loudstream_core.heartbeat import login_session, read_beat
-from loudstream_core.presets import load_preset
-from loudstream_core.settings import SESSION_FILE, user_data_dir
+from loudstream_core.settings import SettingsStore, user_data_dir
 from loudstream_core.watchdog import CHECK_SEC, Reporter, Watchdog
 
 log = logging.getLogger("watchdog")
 
 IS_WINDOWS = sys.platform == "win32"
-_HERE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
-_EXE_NAME = "LoudStream.exe" if IS_WINDOWS else "LoudStream"
 
 
 class Program:
@@ -29,27 +26,14 @@ class Program:
         self._process: subprocess.Popen | None = None
 
     def command(self) -> list[str]:
-        command = ([str(_HERE / _EXE_NAME)] if getattr(sys, "frozen", False)
-                   else [sys.executable, str(_HERE / "LoudStream.py")])
-        session = self._data_dir / SESSION_FILE
-        try:
-            if load_preset(session).streams:    # otherwise LoudStream opens its default preset
-                command += ["--preset", str(session)]
-        except (OSError, ValueError):
-            pass
-        return command
+        """The window only if the user expects one after a login. Later, an open window is still there."""
+        beat = read_beat(self._data_dir)
+        crashed = beat is not None and not beat.closed and beat.session == login_session()
+        headless = crashed or SettingsStore(self._data_dir / "settings.json").load().without_window
+        return launch.command(self._data_dir, headless)
 
     def start(self) -> None:
-        # The new process must not take over the unpacking state of this one
-        env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
-        if not IS_WINDOWS:
-            self._process = subprocess.Popen(self.command(), env=env, cwd=_HERE)
-            return
-        try:    # LoudStream must go on if Windows ends the task of the watchdog
-            self._process = subprocess.Popen(self.command(), env=env, cwd=_HERE,
-                                             creationflags=subprocess.CREATE_BREAKAWAY_FROM_JOB)
-        except PermissionError:
-            self._process = subprocess.Popen(self.command(), env=env, cwd=_HERE)
+        self._process = launch.start(self.command())
 
     def kill(self, pid: int) -> bool:
         process, self._process = self._process, None
@@ -65,9 +49,8 @@ class Program:
         def run(*command):
             return subprocess.run(command, capture_output=True, timeout=30, text=True, errors="replace",
                                   creationflags=subprocess.CREATE_NO_WINDOW).stdout
-        found = run("tasklist", "/FO", "CSV", "/NH", "/FI", f"PID eq {pid}",
-                    "/FI", f"IMAGENAME eq {_EXE_NAME}")
-        if f'"{pid}"' not in found:
+        found = run("tasklist", "/FO", "CSV", "/NH", "/FI", f"PID eq {pid}")
+        if not any(f'"{name}","{pid}"' in found for name in launch.EXE_NAMES):
             return False
         run("taskkill", "/F", "/PID", str(pid))
         time.sleep(2)

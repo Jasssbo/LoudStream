@@ -96,6 +96,8 @@ class StreamWorker:
     def __init__(self, url: str, settings: Settings, clock=time.monotonic, open_stream=av.open):
         self.url = url
         self.settings = settings      # replaced as a whole when options change
+        self.shown = True             # waveform and spectrum cost time, and only a window needs them
+        self._was_shown = True
         self._clock, self._open = clock, open_stream
         self._retry = RetryPolicy(url)
         self._stop = threading.Event()
@@ -148,13 +150,16 @@ class StreamWorker:
     def replacement(self) -> "StreamWorker":
         """A new worker that knows what was received, so that no outage is invented or forgotten."""
         new = StreamWorker(self.url, self.settings, self._clock, self._open)
-        with self._lock:
-            new._last_audio, new._loud_total = self._last_audio, self._loud_total
-            new._failed_at, new._version = self._failed_at, self._version
-            new.answered_at = self.answered_at
-            new._dead_channel, new._dead_sec = self._dead_channel, self._dead_sec
+        new.resume_from(self.reading(), self.answered_at)
+        new.shown, new._version = self.shown, self._version
         new._error = "The receiver failed inside LoudStream and was started again"
         return new
+
+    def resume_from(self, reading: Reading, answered_at: float | None) -> None:
+        """Before the start: go on from what another worker has received."""
+        self._last_audio, self._loud_total = reading.last_audio, reading.loud_total
+        self._failed_at, self.answered_at = reading.failed_at, answered_at
+        self._dead_channel, self._dead_sec = reading.dead_channel, reading.dead_sec
 
     # ── results ──────────────────────────────────────────────────────────────
     def reading(self) -> Reading:
@@ -307,21 +312,20 @@ class StreamWorker:
         audio = pcm.astype(np.float32) * (1.0 / 32768.0)
         short_term = self.analyzer.process_chunk(audio)
         self._update_correlation(audio)
-        self._update_waveform(audio)
-        tail = pcm[-_FFT_SIZE:]
-        self._recent = np.concatenate((self._recent[len(tail):], tail))
-        if now - self._last_fft >= _SPECTRUM_INTERVAL_SEC:
-            self._last_fft = now
-            self._update_spectrum()
+        shown = self.shown
+        if shown:
+            self._update_display(pcm, audio, now)
+        self._was_shown = shown
         self._heard_at = now
         with self._lock:
             self._connected = True
             self._error = ""
             self._count_silence(len(pcm) / self.analyzer.sample_rate, now)
             self._levels = Levels(short_term, self._corr)
-            self._shown_wave[:] = self._wave
-            self._shown_spec[:] = self._spec
-            self._version += 1
+            if shown:
+                self._shown_wave[:] = self._wave
+                self._shown_spec[:] = self._spec
+                self._version += 1
 
     def _count_silence(self, duration: float, now: float) -> None:
         """Measured in playing time: it must not matter whether audio arrives evenly or in bursts."""
@@ -361,6 +365,17 @@ class StreamWorker:
         instant = float(np.dot(left, right)) / power if power > 0 else 0.0
         weight = min(len(audio) / self.analyzer.sample_rate, 1.0)  # ~1 s time constant
         self._corr += weight * (instant - self._corr)
+
+    def _update_display(self, pcm: np.ndarray, audio: np.ndarray, now: float) -> None:
+        if not self._was_shown:     # what was drawn before is not connected to this audio
+            self._wave[:] = 0.0
+            self._recent[:] = 0
+        self._update_waveform(audio)
+        tail = pcm[-_FFT_SIZE:]
+        self._recent = np.concatenate((self._recent[len(tail):], tail))
+        if now - self._last_fft >= _SPECTRUM_INTERVAL_SEC:
+            self._last_fft = now
+            self._update_spectrum()
 
     def _update_waveform(self, audio: np.ndarray) -> None:
         block = max(8, self.settings.waveform_smooth * 16)

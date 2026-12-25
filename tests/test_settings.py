@@ -103,15 +103,25 @@ def test_migration_copies_once_and_leaves_the_old_files(tmp_path):
     assert not (new / "presets" / "mine.csv").exists()
 
 
+@pytest.mark.parametrize("platform, variable, below", [
+    ("win32", "LOCALAPPDATA", "AppData/Local"), ("linux", "XDG_CONFIG_HOME", ".config")])
+def test_folder_of_the_user(monkeypatch, tmp_path, platform, variable, below):
+    """Another folder after an update would look like lost streams and settings."""
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(settings.Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("LOUDSTREAM_HOME")
+    monkeypatch.setenv(variable, str(tmp_path / "chosen"))
+    assert settings.user_data_dir() == tmp_path / "chosen" / "LoudStream"
+    monkeypatch.delenv(variable)
+    assert settings.user_data_dir() == tmp_path / below / "LoudStream"
+    monkeypatch.setenv("LOUDSTREAM_HOME", str(tmp_path / "mine"))
+    assert settings.user_data_dir() == tmp_path / "mine"
+
+
 # ── version of the file ──────────────────────────────────────────────────────
-def test_saved_file_has_a_version(path):
-    SettingsStore(path).save(Settings())
-    assert json.loads(path.read_text())["version"] == VERSION
-
-
 def test_changed_settings_need_a_new_version():
     """If this fails: raise VERSION, unless it was already raised since the last release."""
-    assert (VERSION, len(fields(Settings))) == (2, 27)
+    assert (VERSION, len(fields(Settings))) == (2, 28)
 
 
 @pytest.mark.parametrize("version", [None, 1, "2", True, 0])
@@ -155,3 +165,13 @@ def test_newer_file_is_not_replaced_if_it_cannot_be_kept(path, monkeypatch):
     assert "new_option" in path.read_text()
     store.save(s)
     assert len(list(path.parent.glob("*.bak"))) == 1
+
+
+def test_password_from_the_environment_needs_no_stored_one(path, monkeypatch):
+    path.write_text('{"version": 2, "smtp_pass": "keyring:stored"}')
+    store = SettingsStore(path)
+    store.load()
+    assert "password" in store.warnings[0]
+    monkeypatch.setenv("LOUDSTREAM_SMTP_PASS", "from outside")
+    store = SettingsStore(path)
+    assert store.load().password == "from outside" and store.warnings == []

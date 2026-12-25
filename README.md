@@ -1,6 +1,6 @@
 # LoudStream
 
-Real-time monitor for up to 16 HTTP audio streams (MP3/AAC), made for radio and web radio.
+Real-time monitor for up to 124 HTTP audio streams (MP3/AAC), made for radio and web radio.
 It shows waveform, spectrum, short-term loudness and stereo correlation for each stream, and sends an email when a stream goes down, falls silent or becomes unstable.
 
 ![Python](https://img.shields.io/badge/Python-3.12+-blue.svg)
@@ -15,10 +15,12 @@ It shows waveform, spectrum, short-term loudness and stereo correlation for each
 
 ## Features
 
-- **Up to 16 stereo streams at once**, loaded from CSV presets. Files saved by Excel with `;` work too, and every row that cannot be used is reported.
+- **Up to 124 stereo streams at once**, 16 on each page, loaded from CSV presets. Files saved by Excel with `;` work too, and every row that cannot be used is reported.
 - **Short-term loudness** (3 s, LUFS) with ITU-R BS.1770 K-weighting, coloured against a selectable target (EBU R128, AES77, Spotify, YouTube and others).
 - **Stereo correlation**, waveform and a 256-point logarithmic spectrum (20 Hz to 20 kHz).
 - **Outage, silence and instability alerts** by email, described below.
+- **Overview** of all streams on one screen, as green, yellow and red tiles, with the details of a stream one click away.
+- **Any number of windows, or none**: monitoring is a program of its own, `LoudStreamHeadless`. Windows only show and control it.
 - **Audio preview** of any stream through `ffplay`.
 - **Secrets in stream addresses** (logins, `?token=…` and similar) are left out of emails, logs and the window. A key that is part of the path cannot be recognised.
 - **Protected SMTP password**: Windows DPAPI, or the system keyring on Linux. If neither works, LoudStream asks before saving it unencrypted.
@@ -36,6 +38,12 @@ Turn on **Options → Keep LoudStream running**. A small second program, `LoudSt
 - tells the *global recipients* from when to when nothing was monitored, or that LoudStream does not start. If it keeps crashing, the third email is the last until it has run for 15 minutes.
 
 If you close LoudStream yourself, the watchdog closes too, and both stay closed until you open LoudStream or log in again. After an update, open LoudStream once: monitoring and the watchdog start again only then. For a PC that must recover from a power cut alone, also turn on automatic login in Windows, preferably for a user without administrator rights. No external service is involved.
+
+### Without a window
+
+`LoudStreamHeadless` (`LoudStreamHeadless.exe` on Windows) monitors and sends emails without a window and without Qt. It uses the settings and presets of the window. A window starts it if it does not run yet. To keep it running without one, turn on **Options → Go on without a window**, or start it directly; the steps are in the [guide](docs/GUIDE.md#5-without-a-window).
+
+Windows connect to it and can be opened, closed or crash without interrupting the monitoring. Streams and options changed in one window appear in all others. Only programs of the same user on the same PC can connect.
 
 | Situation | What you receive |
 | :--- | :--- |
@@ -60,7 +68,8 @@ A problem is: disconnected, connected without audio data for 10 s, or below the 
 - With a full disk, alerts continue from memory and the window shows a warning.
 - Several LoudStream instances on the same user account do not send the same alert twice.
 - If emails cannot be delivered, the window says so in red.
-- If the receiver of one stream or the email sender dies or hangs inside LoudStream, only that part is replaced. If the alert storage no longer answers, the window says so and the watchdog, if it is on, restarts LoudStream.
+- If the receiver of one stream or the email sender dies or hangs inside LoudStream, only that part is replaced. Streams are received in separate processes, up to 32 in each; one that crashes is replaced, and the window goes on. If the alert storage no longer answers, the window says so and the watchdog, if it is on, restarts LoudStream.
+- If the monitoring program itself crashes, an open window starts it again within seconds, with the same streams. Meanwhile no stream is shown as green.
 
 Choose the values for your programme: 30 seconds of very quiet music is reported as silence, and a stream that alternates 40 s down and 40 s up sends an email each time.
 
@@ -75,10 +84,12 @@ stream_worker -> analyzer -> alerts -> notifier -> SMTP
                                    v
                  monitor (joins all of them, own thread)
                                    |
-                       LoudStream.py (PyQt6 window)
+              service (in LoudStreamHeadless.py)
+                                   |  local connection
+             windows (LoudStream.py, PyQt6), any number
 ```
 
-The monitoring core in `src/loudstream_core/` does not depend on the window. Alerts keep working while the window is busy or minimised, and each module is tested on its own.
+`receivers` runs the stream workers in child processes, so that all processor cores are used. The monitoring core in `src/loudstream_core/` does not depend on the window. Alerts keep working while the window is busy or minimised, and each module is tested on its own.
 
 ## Measured accuracy
 
@@ -96,7 +107,7 @@ The monitoring core in `src/loudstream_core/` does not depend on the window. Ale
 LoudStream does not measure integrated loudness, loudness range or peaks, and is not a certified EBU Mode meter.
 
 ```bash
-pip install -r requirements-dev.txt
+pip install --require-hashes -r requirements.lock
 pytest
 ```
 
@@ -110,12 +121,14 @@ The tests also run the real window against a local radio station and a local mai
 LoudStream/
 ├── AGENTS.md, .agents/skills/    # guidance for AI coding agents
 ├── src/
-│   ├── LoudStream.py             # start here: main window
+│   ├── LoudStream.py             # a window
+│   ├── LoudStreamHeadless.py     # start here: the monitoring
 │   ├── LoudStreamWatchdog.py     # starts LoudStream again if it stops
 │   ├── loudstream_gui/           # PyQt6 widgets
 │   ├── loudstream_core/          # monitoring core, no GUI
 │   ├── requirements.txt
 │   └── customization/            # shipped defaults: standards.json, Default.csv
+├── requirements.lock             # exact versions for tests and builds, Python 3.12
 ├── tests/
 └── Windows/                      # PyInstaller spec, Inno Setup script, ffmpeg_bin/
 ```
@@ -213,7 +226,7 @@ You can build the executable from either the `Windows/` folder or the repository
 
 ```powershell
 # On Windows PowerShell
-pip install -r src/requirements.txt -r Windows/requirements-build.txt
+pip install --require-hashes -r requirements.lock
 
 # Run the build from the Windows directory
 cd Windows && pyinstaller LoudStream.spec
@@ -244,7 +257,10 @@ The installer will be generated in `Windows/Output/`.
 | **OS** | Windows 10 64-bit / Linux x86_64 | Windows 11 / Modern Linux |
 | **Python** | 3.12+ (manual build only) | 3.12+ |
 | **RAM** | 4 GB | 8 GB |
+| **Processor** | 2 cores | 4 cores for more than 60 streams |
 | **Disk Space** | ~200 MB | 500 MB |
+
+Measured with 124 local MP3 streams of 128 kbps on a notebook processor of 2012 (Intel i5-3210M, 2 cores, Linux): about 1.3 of its 4 threads and 0.9 GB without a window, slightly more memory with the overview, 1.8 threads and 1.1 GB with the meters, all in real time. HTTPS, AAC and higher bitrates need more. The network must carry the bitrate of all streams: 124 × 128 kbps are 16 Mbit/s without interruption.
 
 ---
 

@@ -10,7 +10,7 @@ import logging
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 
 from .alerts import ChannelAlert, EventKind, Problem, State, StreamAlertState
@@ -181,6 +181,12 @@ class Monitor:
         with self._lock:
             if stream := self._streams.get(stream_id):
                 stream.name = name
+
+    def show(self, stream_ids: Collection[int]) -> None:
+        """Waveform and spectrum are calculated only for these streams."""
+        with self._lock:
+            for stream_id, stream in self._streams.items():
+                stream.worker.shown = stream_id in stream_ids
 
     def configure(self, settings: Settings) -> None:
         with self._lock:

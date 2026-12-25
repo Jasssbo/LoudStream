@@ -18,6 +18,7 @@ _LABELS = [
     "✓ Apply",
     "Enable alerts (LoudStream must stay open)", "✉ Email alerts: ON while LoudStream is open",
     "Keep LoudStream running (start after login and after a crash)", "⚠ ALERT EMAILS ARE FAILING",
+    "Go on without a window (when the window is closed)", "▦ Overview", "▤ Meters", "⧉ New window",
     "Silence threshold (LUFS)", "Report after a continuous problem of (seconds)",
     "Also report if one stereo channel is silent for a minute"]
 

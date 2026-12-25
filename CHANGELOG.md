@@ -12,6 +12,11 @@ What changes for the people who use LoudStream. The newest version is first.
 - Streams that refuse the connection are retried at most every 5 minutes, so a corrected one can take that long to return.
 
 ### New
+- Up to 124 streams instead of 16. **Meters** shows 16 on a page, and the page buttons warn about the others.
+- **Overview**: all streams on one screen as green, yellow and red tiles. A click shows the details.
+- Monitoring is now a program of its own, `LoudStreamHeadless`. You can open several windows on the same streams, and a window that is closed or crashes does not interrupt it.
+- **Go on without a window**: monitoring goes on after the last window is closed, or on a PC without a screen.
+- Streams are received in separate processes. A crash while decoding one no longer ends LoudStream.
 - **Keep LoudStream running** (Windows): starts it after login and after a crash, and reports from when to when nothing was monitored.
 - Emails for unstable streams and for one silent stereo channel.
 - Emails wait on disk until the mail server accepts them, for up to 24 hours. The window says in red if they fail.

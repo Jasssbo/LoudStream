@@ -41,6 +41,16 @@ def test_full_disk_does_not_look_like_a_stopped_program(tmp_path, monkeypatch):
     assert read_beat(tmp_path).changed > 1
 
 
+def test_deleted_file_is_written_again(tmp_path):
+    """Otherwise the watchdog would start a second LoudStream."""
+    heart = Heartbeat(tmp_path, lambda: True, "s1")
+    heart.beat()
+    (tmp_path / FILE_NAME).unlink()
+    heart.beat()
+    heart.beat()
+    assert read_beat(tmp_path).pid == os.getpid()
+
+
 def test_damaged_or_missing_file(tmp_path):
     assert read_beat(tmp_path) is None
     (tmp_path / FILE_NAME).write_text("[")

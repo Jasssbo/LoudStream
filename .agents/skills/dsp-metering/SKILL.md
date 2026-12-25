@@ -10,7 +10,7 @@ description: Loudness, correlation, waveform and spectrum calculations. Use when
 - References in tests must be **independent** of the code: ITU's printed coefficients or pyloudnorm, never a value the analyzer produced.
 - Filter state below 1e-15 is set to zero. Without that, digital silence costs about 14x more CPU (subnormal numbers).
 - One NaN sample must not poison the filters.
-- `process()` runs every 100 ms for each of 16 streams. Use NumPy on whole blocks, no Python loop over samples.
+- `process()` runs every 100 ms for each of up to 124 streams; waveform and spectrum only for the 16 shown. Use NumPy on whole blocks, no Python loop over samples.
 - `standards.json`: each entry needs a published source for its target. A codec specification is not a loudness target.
 
 Run `pytest tests/test_analyzer.py tests/test_stream_worker.py`.

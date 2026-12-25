@@ -44,10 +44,20 @@ class AlertsPage(QWidget):
             if autostart.is_supported() else "Available in the installed Windows version")
         layout.addWidget(self._keep_running_chk)
 
+        self._without_window_chk = QCheckBox("Go on without a window (when the window is closed)")
+        self._without_window_chk.setChecked(settings.without_window)
+        self._without_window_chk.setStyleSheet(LABEL_STYLE)
+        self._without_window_chk.setToolTip(
+            "Closing the window leaves monitoring and emails running and saves computing time.\n"
+            "With the option above, LoudStream also starts without a window after login.\n"
+            "Open LoudStream to see the streams again.")
+        layout.addWidget(self._without_window_chk)
+
     def values(self) -> dict:
         return {
             "channel_alerts_enabled": self._channel_chk.isChecked(),
             "keep_running": self._keep_running_chk.isChecked(),
+            "without_window": self._without_window_chk.isChecked(),
             "silence_alerts_enabled": self._alerts_enabled_chk.isChecked(),
             "silence_threshold_lufs": float(self._silence_thresh_spin.value()),
             "alert_confirm_seconds": self._confirm_spin.value(),
@@ -57,6 +67,7 @@ class AlertsPage(QWidget):
     def reset(self, defaults: Settings) -> None:
         self._channel_chk.setChecked(defaults.channel_alerts_enabled)
         self._keep_running_chk.setChecked(defaults.keep_running)
+        self._without_window_chk.setChecked(defaults.without_window)
         self._alerts_enabled_chk.setChecked(defaults.silence_alerts_enabled)
         self._silence_thresh_spin.setValue(int(defaults.silence_threshold_lufs))
         self._confirm_spin.setValue(defaults.alert_confirm_seconds)

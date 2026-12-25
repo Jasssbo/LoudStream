@@ -24,7 +24,7 @@ CHANGED = Settings(
     silence_alerts_enabled=False, silence_threshold_lufs=-55.0, alert_confirm_seconds=45,
     alert_cooldown_mins=20, global_alert_email="a@x.it, b@x.it", smtp_enabled=True,
     smtp_host="mail.x.it", smtp_port=2525, smtp_security="starttls", smtp_user="user@x.it",
-    smtp_from="from@x.it", smtp_pass="secret", keep_running=True,
+    smtp_from="from@x.it", smtp_pass="secret", keep_running=True, without_window=True,
     channel_alerts_enabled=False)
 NOT_IN_DIALOG = {f"{kind}_{part}"
                  for kind in ("alert", "unstable", "recovery") for part in ("subject", "body")}
@@ -79,6 +79,7 @@ CONTROLS = {
     "smtp_pass": ("_smtp_pass_edit", lambda c: c.setText("secret")),
     "channel_alerts_enabled": ("_channel_chk", lambda c: c.setChecked(False)),
     "keep_running": ("_keep_running_chk", lambda c: c.setChecked(True)),
+    "without_window": ("_without_window_chk", lambda c: c.setChecked(True)),
 }
 
 

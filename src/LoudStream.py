@@ -16,39 +16,37 @@ You should have received a copy of the GNU General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 ====================
-Shows up to 16 stereo HTTP audio streams: waveform, spectrum, short-term LUFS
-and phase correlation. Decoding, alert rules and email live in the Qt-free package
-loudstream_core, widgets in loudstream_gui. This file still holds the main
-window and the startup code, until they move to loudstream_gui as well.
+One window of LoudStream. The streams are received and watched by the service, LoudStreamHeadless,
+which goes on without any window; this program shows them and sends commands. It may be open several
+times: 16 streams at a time with waveform, spectrum, short-term LUFS and phase correlation, or an
+overview of all of them. This file still holds the main window and the startup code, until they move
+to loudstream_gui as well.
 
 Usage:
-    python LoudStream.py [preset]
+    python LoudStream.py [--overview] [preset]
 """
 
 import argparse
 import ctypes
+import functools
 import logging
-import logging.handlers
-import platform
 import re
 import sys
-import tempfile
-import threading
 import time
 from pathlib import Path
 
-from loudstream_core import __version__, autostart, usage
-from loudstream_core.heartbeat import Heartbeat, login_session
-from loudstream_core.monitor import Monitor, smtp_config
-from loudstream_core.notifier import Notifier
-from loudstream_core.presets import MAX_STREAMS, PresetStream, is_valid_stream_url, load_preset, save_preset
-from loudstream_core.settings import SESSION_FILE, Settings, SettingsStore, migrate_v11, user_data_dir
+from loudstream_core import __version__, autostart, launch, usage
+from loudstream_core.client import ServiceClient
+from loudstream_core.presets import MAX_STREAMS, PresetStream, find_preset, is_valid_stream_url, load_preset, save_preset
+from loudstream_core.settings import Settings, SettingsStore, migrate_v11, user_data_dir
 from loudstream_core.standards import MeteringStandard, load_standards, pick_standard
-from loudstream_core.store import AlertStore
+from loudstream_core.startup import hold_mutex, setup_logging
 from loudstream_gui.audio_player import AudioPlayer, kill_all_ffplay
 from loudstream_gui.options import OptionsDialog
+from loudstream_gui.overview import Overview
+from loudstream_gui.page_bar import PAGE_SIZE, PageBar, severity
 from loudstream_gui.platform_windows import IS_WINDOWS, NOTIFY_FOR_THIS_SESSION, SessionNotificationFilter
-from loudstream_gui.runtime import BACKGROUND, BASE_DIR, bundled, find_binary
+from loudstream_gui.runtime import BACKGROUND, BASE_DIR, bundled, collect_garbage_here, find_binary
 from loudstream_gui.stream_card import StreamCard
 from loudstream_gui.theme import ACCENT, ACCENT2, BG_CARD, BG_CARD2, BG_DARK, GRAY, GRAY2, GREEN, RED, TEXT, TEXT_DIM
 
@@ -61,59 +59,33 @@ from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QPalette, QIcon
 
 
-def _setup_logging(data_dir: Path):
-    """Log to a rotating file, and make sure an unexpected error is recorded instead of fatal."""
-    handlers = []
-    try:
-        (data_dir / "logs").mkdir(parents=True, exist_ok=True)
-        handlers.append(logging.handlers.RotatingFileHandler(
-            data_dir / "logs" / "loudstream.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8"))
-    except OSError:
-        pass
-    if sys.stderr is not None:  # None in the windowed Windows executable
-        handlers.append(logging.StreamHandler())
-    logging.basicConfig(level=logging.INFO, handlers=handlers or [logging.NullHandler()],
-                        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
-
-    # Without its own excepthook PyQt6 aborts the whole program, and with it all monitoring,
-    # on any exception raised in a slot.
-    def _hook(kind, value, trace):
-        if issubclass(kind, KeyboardInterrupt):
-            sys.__excepthook__(kind, value, trace)
-        else:
-            log.critical("Unexpected error", exc_info=(kind, value, trace))
-    sys.excepthook = _hook
-    threading.excepthook = lambda a: log.critical(
-        "Unexpected error in thread %s", a.thread.name if a.thread else "?",
-        exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
-
-
 # ── Main window ───────────────────────────────────────────────────────
 class MainWindow(QMainWindow):
     MAX_STREAMS = MAX_STREAMS
     _keep_running_failed = pyqtSignal(str)
 
-    def __init__(self, monitor: Monitor, settings: Settings, settings_store: SettingsStore,
-                 data_dir: Path, preset_name: str | None = None, heartbeat: Heartbeat | None = None):
+    def __init__(self, client: ServiceClient, settings: Settings, settings_store: SettingsStore,
+                 data_dir: Path, preset_name: str | None = None, overview: bool = False):
         super().__init__()
         self.setWindowTitle("LoudStream")
         self.setMinimumSize(1100, 700)
-        self._cards: list[StreamCard] = []
+        self._client = client
+        self._streams: dict[int, PresetStream] = {}     # as told by the service
+        self._cards: dict[int, StreamCard] = {}         # made when they are first seen
+        self._preset = ""                               # the one the service has loaded last
         self._active_player: AudioPlayer | None = None
         self._active_card:  StreamCard  | None = None
 
-        self._monitor = monitor
         self._settings = settings       # replaced as a whole, never modified, by _on_config_changed
         self._standards = load_standards(bundled("customization", "metering_standards", "standards.json"))
         self._settings_store = settings_store
         self._preset_dir = data_dir / "presets"
         self._preset_dir.mkdir(parents=True, exist_ok=True)
         self._next_health_check = 0.0
-        self._heartbeat = heartbeat
-        self._session_file = data_dir / SESSION_FILE
-        self._remembered: list[PresetStream] = []
-        self._remembering = None
+        self._wanted_preset = preset_name
         self._session_ending = False
+        self._settings_known: Settings | None = None
+        self._drawn: set[int] | None = None     # the streams whose curves are calculated
         QApplication.instance().commitDataRequest.connect(self._on_session_ending)
         self._keep_running_failed.connect(
             lambda text: QMessageBox.warning(self, "Keep LoudStream running", text))
@@ -122,13 +94,15 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._refresh_preset_list()
+        self._preset_combo.setCurrentIndex(-1)      # until it is known: "Overwrite" must hit the right one
+        self._switch_view(overview)
 
         self._timer = QTimer()
         self._timer.timeout.connect(self._refresh_all)
         self._timer.start(self._settings.refresh_ms)
 
         # From the window on purpose: missing rows then show that it did not react
-        self._usage_log = usage.UsageLog(data_dir / "logs" / "usage.csv")
+        self._usage_log = usage.UsageLog(data_dir / "logs" / "usage-window.csv")
         self._recording = None
         self._usage_timer = QTimer()
         self._usage_timer.timeout.connect(self._record_usage)
@@ -153,28 +127,16 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass  # Not critical: only redrawing is affected
 
-        self._startup_messages = list(settings_store.warnings)
-        path = self._find_preset(preset_name) if preset_name else None
-        if preset_name and path is None:
-            self._startup_messages.append(f"Preset '{preset_name}' was not found; the default was loaded.")
-        path = path or self._find_preset("default")
-        if path:
-            self._load_preset_file(path, startup=True)
-        if self._startup_messages:
-            # Shown after start: monitoring is already running and does not wait for the answer
-            QTimer.singleShot(0, lambda: QMessageBox.warning(
-                self, "LoudStream", "\n\n".join(self._startup_messages)))
+        if settings_store.warnings:
+            self._tell_later("LoudStream", "\n\n".join(settings_store.warnings))
+
+    def _tell_later(self, title: str, text: str):
+        """Shown on its own: the window goes on and does not wait for the answer."""
+        QTimer.singleShot(0, lambda: QMessageBox.warning(self, title, text))
 
     @property
     def _standard(self) -> MeteringStandard:
         return pick_standard(self._standards, self._settings.metering_standard)
-
-    def _find_preset(self, name: str) -> Path | None:
-        """Accept a file path or the name of a preset, ignoring case and extension."""
-        if Path(name).is_file():
-            return Path(name)
-        wanted = name.lower().removesuffix(".csv")
-        return next((f for f in self._preset_files() if f.stem.lower() == wanted), None)
 
     def _build_ui(self):
         self.setStyleSheet(f"""
@@ -278,7 +240,7 @@ class MainWindow(QMainWindow):
         self._add_btn.setFixedWidth(180)
         self._add_btn.clicked.connect(self._add_streams)
 
-        self._count_label = QLabel("0 / 16")
+        self._count_label = QLabel(f"0 / {self.MAX_STREAMS}")
         self._count_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._count_label.setStyleSheet(f"color: {TEXT_DIM}; font-size: 15px; font-family: 'Courier New'; font-weight: bold;")
         
@@ -311,7 +273,7 @@ class MainWindow(QMainWindow):
         quit_btn = QPushButton("Exit") #⏻
         quit_btn.setFixedHeight(54)  # Match URL input
         quit_btn.setFixedWidth(80)
-        quit_btn.setToolTip("Stop all streams and close the program")
+        quit_btn.setToolTip("Close this window")
         quit_btn.setStyleSheet(f"""
             QPushButton {{
                 background: transparent;
@@ -418,12 +380,33 @@ class MainWindow(QMainWindow):
         preset_bar.addWidget(del_btn)
         preset_bar.addWidget(browse_btn)
         preset_bar.addStretch()
+
+        self._view_btn = _small_btn("", "Switch between all streams at a glance and their meters")
+        self._view_btn.clicked.connect(lambda: self._switch_view(not self._in_overview))
+        window_btn = _small_btn("⧉ New window", "Open another window, e.g. for a second page or screen")
+        window_btn.clicked.connect(self._open_window)
+        preset_bar.addWidget(self._view_btn)
+        preset_bar.addWidget(window_btn)
         main_layout.addLayout(preset_bar)
 
         # ── Email alert status ──
         self._mail_status = QLabel()
         self._mail_status.setWordWrap(True)
         main_layout.addWidget(self._mail_status)
+
+        # ── Overview of all streams, or pages with meters ──
+        self._overview = Overview(self._make_card, self._drop_card)
+        main_layout.addWidget(self._overview, 1)
+        self._meters = QWidget()
+        meters_layout = QVBoxLayout(self._meters)
+        meters_layout.setContentsMargins(0, 0, 0, 0)
+        meters_layout.setSpacing(10)
+        main_layout.addWidget(self._meters, 1)
+
+        # ── Pages ──
+        self._pages = PageBar()
+        self._pages.page_changed.connect(self._on_page_changed)
+        meters_layout.addWidget(self._pages)
 
         # ── Scroll area with grid ──
         self._scroll = QScrollArea()
@@ -435,7 +418,7 @@ class MainWindow(QMainWindow):
         self._grid.setSpacing(4)  # Minimal grid spacing
         self._scroll.setWidget(self._grid_container)
 
-        main_layout.addWidget(self._scroll, 1)
+        meters_layout.addWidget(self._scroll, 1)
 
         # ── Initial hint ──
         self._hint = QLabel(
@@ -469,68 +452,144 @@ class MainWindow(QMainWindow):
             return None
         return self._preset_combo.itemData(idx)
 
-    def _load_preset_file(self, path: Path, replace: bool = False, startup: bool = False):
+    def _load_preset_file(self, path: Path, replace: bool = False):
         """Add the streams of a CSV file, or replace the current ones."""
-        already = frozenset() if replace else frozenset(c.url for c in self._cards)
+        already = frozenset() if replace else frozenset(s.url for s in self._streams.values())
         try:
             report = load_preset(path, self.MAX_STREAMS - len(already), already)
         except (OSError, ValueError) as e:
-            if startup:
-                self._startup_messages.append(f"Preset '{path.name}' could not be read: {e}")
-            else:
-                QMessageBox.critical(self, "Preset read error", str(e))
+            QMessageBox.critical(self, "Preset read error", str(e))
             return
 
+        # A file from another folder is no preset: "Overwrite" must not hit another one with its streams
+        preset = path.stem if path.parent == self._preset_dir else ""
         if replace and report.streams:
-            self._close_all_streams()
-        self._add_cards(report.streams)
-        shown = self._preset_combo.findText(path.stem)
-        # The streams of the last session are no preset: "Save" must not overwrite another one with them
-        self._preset_combo.setCurrentIndex(shown if path == self._session_file else max(0, shown))
+            self._client.replace(report.streams, preset)
+        else:
+            self._client.add(report.streams, preset)
 
         problems = report.problems
-        if not report.streams and not problems and not startup:
+        if not report.streams and not problems:
             problems = ["No streams found. Expected columns: name, url, email."]
         if problems:
-            text = f"{path.name}: {len(report.streams)} streams loaded.\n\n" + "\n".join(problems[:20])
-            if len(problems) > 20:
-                text += f"\n… and {len(problems) - 20} more"
-            if startup:
-                self._startup_messages.append(text)
-            else:
-                QMessageBox.warning(self, "Preset loaded with problems", text)
+            self._show_preset_problems(f"{path.name}: {len(report.streams)} streams loaded.", problems)
 
-    def _add_cards(self, streams: list[PresetStream]):
-        for n, stream in enumerate(streams):
-            card = StreamCard(self._monitor, stream, len(self._cards), self._settings, self._standard,
-                              self._grid_container, delay_ms=n * 250)
-            card.remove_requested.connect(self._remove_card)
-            card.listen_requested.connect(self._on_listen_requested)
-            self._cards.append(card)
-        if streams:
-            self._hint.hide()
+    def _show_preset_problems(self, title: str, problems: list[str]):
+        text = f"{title}\n\n" + "\n".join(problems[:20])
+        if len(problems) > 20:
+            text += f"\n… and {len(problems) - 20} more"
+        self._tell_later("Preset loaded with problems", text)
+
+    # ── What the service says ──────────────────────────────────────────────────
+    def _follow_service(self):
+        """Take over what has changed, here or in another window."""
+        client = self._client
+        if client.settings is not None and client.settings != self._settings and client.settings is not \
+                self._settings_known:
+            self._use_settings(client.settings)
+        self._settings_known = client.settings
+        if client.streams is not self._streams:
+            self._take_streams(client.streams)
+        if client.connected and client.preset != self._preset:
+            self._preset = client.preset
+            self._preset_combo.setCurrentIndex(self._preset_combo.findText(self._preset))
+        if client.problems:
+            problems, client.problems = client.problems, []
+            self._show_preset_problems("Problems at the start:", problems)
+        if client.connected and self._wanted_preset:
+            wanted, self._wanted_preset = self._wanted_preset, None
+            if not client.started_service:
+                QTimer.singleShot(0, functools.partial(self._offer_preset, wanted))
+        self._hint.setText("No active streams.\nPaste URLs above or load a CSV preset." if client.connected
+                           else "Waiting for the monitoring…")
+
+    def _offer_preset(self, name: str):
+        """This window was opened with a preset, but other streams are being monitored already."""
+        path = find_preset(self._preset_dir, name)
+        if path is None:
+            QMessageBox.warning(self, "LoudStream", f"Preset '{name}' was not found.")
+            return
+        try:
+            wanted = {s.url for s in load_preset(path).streams}
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "Preset read error", str(e))
+            return
+        current = {s.url for s in self._streams.values()}
+        if wanted <= current:
+            return
+        if not current or QMessageBox.question(
+                self, "Confirm", f"LoudStream is already monitoring {len(current)} other stream(s).\n\n"
+                f"Replace them with «{path.stem}»?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            self._load_preset_file(path, replace=True)
+
+    def _take_streams(self, streams: dict[int, PresetStream]):
+        # After a restart of the service the same number may mean another stream
+        for stream_id in [i for i, c in self._cards.items() if i not in streams or streams[i].url != c.url]:
+            card = self._cards.pop(stream_id)
+            self._grid.removeWidget(card)
+            self._drop_card(card)
+        if self._overview.card and streams.get(self._overview.chosen, PresetStream("", "")).url \
+                != self._overview.card.url:
+            self._overview.choose(None)
+        same_list = list(streams) == list(self._streams)
+        self._streams = streams
+        for card in self._all_cards():
+            card.set_name(streams[card.stream_id].name)
+        if not same_list:
+            for number, stream_id in enumerate(streams):
+                if card := self._cards.get(stream_id):
+                    card.update_index(number)
+            self._overview.set_streams(list(streams))
             self._relayout()
             self._update_count()
 
-    def _close_all_streams(self):
-        """Stop and remove all streams."""
-        self._stop_listening()
-        for card in self._cards:
-            card.stop_stream()
-            card.setParent(None)
-            card.deleteLater()
-        self._cards.clear()
-        self._hint.show()
+    def _all_cards(self) -> list[StreamCard]:
+        return [*self._cards.values(), *([self._overview.card] if self._overview.card else [])]
+
+    def _make_card(self, stream_id: int) -> StreamCard:
+        card = StreamCard(self._client, stream_id, self._streams[stream_id], list(self._streams).index(stream_id),
+                          self._settings, self._standard)
+        card.listen_requested.connect(self._on_listen_requested)
+        return card
+
+    def _drop_card(self, card: StreamCard):
+        if card is self._active_card:
+            self._stop_listening()
+        card.hide()
+        card.deleteLater()
+
+    def _visible_ids(self) -> list[int]:
+        """The streams of the current page."""
+        ids = list(self._streams)
+        return [ids[i] for i in self._pages.visible_range if i < len(ids)]
+
+    # ── Views ──────────────────────────────────────────────────────────────────
+    @property
+    def _in_overview(self) -> bool:
+        return self._meters.isHidden()
+
+    def _switch_view(self, overview: bool):
+        self._meters.setVisible(not overview)
+        self._overview.setVisible(overview)
+        self._view_btn.setText("▤ Meters" if overview else "▦ Overview")
         self._relayout()
-        self._update_count()
+        self._refresh_all()
+
+    def _open_window(self):
+        try:
+            launch.start(launch.program(launch.WINDOW, *([] if self._in_overview else ["--overview"])))
+        except OSError as exc:
+            QMessageBox.critical(self, "New window", str(exc))
 
     def _save_preset_to(self, path: Path):
         """Save name, url and email of all streams."""
-        if not self._cards:
+        if not self._streams:
             QMessageBox.warning(self, "No streams", "There are no active streams to save.")
             return
         try:
-            save_preset(path, [card.stream for card in self._cards])
+            save_preset(path, list(self._streams.values()))
             self._refresh_preset_list()
             self._preset_combo.setCurrentIndex(max(0, self._preset_combo.findText(path.stem)))
         except Exception as e:
@@ -542,7 +601,7 @@ class MainWindow(QMainWindow):
         if not path:
             return
         # Ask before replacing active streams
-        if self._cards:
+        if self._streams:
             reply = QMessageBox.question(
                 self, "Confirm",
                 f"Close all active streams and load «{path.stem}»?",
@@ -594,6 +653,7 @@ class MainWindow(QMainWindow):
             try:
                 path.unlink()
                 self._refresh_preset_list()
+                self._preset_combo.setCurrentIndex(self._preset_combo.findText(self._preset))
             except Exception as e:
                 QMessageBox.critical(self, "Error", str(e))
 
@@ -626,9 +686,9 @@ class MainWindow(QMainWindow):
         skipped_limit = []
 
         for url in urls:
-            if any(c.url == url for c in self._cards) or url in accepted:
+            if any(s.url == url for s in self._streams.values()) or url in accepted:
                 skipped_dup.append(url)
-            elif len(self._cards) + len(accepted) >= self.MAX_STREAMS:
+            elif len(self._streams) + len(accepted) >= self.MAX_STREAMS:
                 skipped_limit.append(url)
             else:
                 accepted.append(url)
@@ -636,7 +696,7 @@ class MainWindow(QMainWindow):
         added = len(accepted)
         if added:
             self._url_input.clear()
-            self._add_cards([PresetStream("", url) for url in accepted])
+            self._client.add([PresetStream("", url) for url in accepted])
 
         # Short feedback
         msgs = []
@@ -648,26 +708,6 @@ class MainWindow(QMainWindow):
             msgs.append(f"✗ {len(skipped_limit)} not added: limit {self.MAX_STREAMS} reached.")
         if msgs and (skipped_dup or skipped_limit):
             QMessageBox.information(self, "Result", "\n".join(msgs))
-
-    def _remove_card(self, card: StreamCard):
-        if card not in self._cards:
-            return
-        # Stop the preview if it belongs to this card
-        if card is self._active_card:
-            self._stop_listening()
-        card.stop_stream()
-        self._cards.remove(card)
-        card.setParent(None)
-        card.deleteLater()
-
-        for i, c in enumerate(self._cards):
-            c.update_index(i)
-
-        if not self._cards:
-            self._hint.show()
-
-        self._relayout()
-        self._update_count()
 
     def _on_listen_requested(self, card: StreamCard):
         if card is self._active_card: self._stop_listening(); return
@@ -719,9 +759,20 @@ class MainWindow(QMainWindow):
         while self._grid.count():
             item = self._grid.takeAt(0)
             if item and item.widget(): item.widget().setParent(None)
-        n = len(self._cards)
+        self._pages.set_count(len(self._streams))
+        for card in self._cards.values():
+            card.hide()
+        if self._in_overview:
+            return      # laid out when it is shown
+        for stream_id in self._visible_ids():
+            if stream_id not in self._cards:
+                card = self._cards[stream_id] = self._make_card(stream_id)
+                card.remove_requested.connect(lambda card: self._client.remove(card.stream_id))
+        cards = [self._cards[i] for i in self._visible_ids()]
+        n = len(cards)
         if n == 0:
             self._grid.addWidget(self._hint, 0, 0, 1, 12); self._hint.show(); return
+        self._hint.hide()
         
         # Compute balanced row sizes
         row_sizes = self._compute_row_sizes(n)
@@ -738,45 +789,61 @@ class MainWindow(QMainWindow):
         for row_idx, row_size in enumerate(row_sizes):
             col_span = GRID_COLS // row_size  # 12/4=3, 12/3=4, 12/2=6, 12/1=12
             for item_idx in range(row_size):
-                if card_idx < len(self._cards):
-                    card = self._cards[card_idx]
+                if card_idx < n:
+                    card = cards[card_idx]
                     col_start = item_idx * col_span
                     self._grid.addWidget(card, row_idx, col_start, 1, col_span)
                     card.show()
                     card_idx += 1
 
+        self._draw_visible()
+
+    def _on_page_changed(self, _page: int):
+        self._relayout()
+        self._show_pages()
+        self._refresh_all()
+
+    def _draw_visible(self):
+        """Curves are calculated only for cards that can be seen."""
+        if self.isMinimized():
+            wanted = set()
+        elif self._in_overview:
+            wanted = {self._overview.chosen} - {None}
+        else:
+            wanted = set(self._visible_ids())
+        if wanted != self._drawn:
+            self._drawn = wanted
+            self._client.show(wanted)
+
+    def _show_pages(self):
+        """The page buttons tell about problems of streams that are not visible."""
+        snapshots = [self._client.snapshot(i) for i in self._streams]
+        self._pages.show_severity([severity(snapshots[i:i + PAGE_SIZE])
+                                   for i in range(0, max(1, len(snapshots)), PAGE_SIZE)])
+
     def _update_count(self):
-        n = len(self._cards)
+        n = len(self._streams)
         self._count_label.setText(f"{n} / {self.MAX_STREAMS}")
         self._add_btn.setEnabled(n < self.MAX_STREAMS)
 
     def _refresh_all(self):
+        self._follow_service()
         now = time.monotonic()
         if now >= self._next_health_check:
             self._next_health_check = now + 1.0
             self._show_mail_status()
-            self._remember_session()
+            self._show_pages()
+        self._draw_visible()
         if self.isMinimized():
             return  # monitoring runs in its own thread and is not affected
-        for card in self._cards:
+        if self._in_overview:
+            self._overview.refresh(self._streams, self._client.snapshot)
+            return
+        for card in [self._cards[i] for i in self._visible_ids()]:
             try:
                 card.refresh_display()
             except Exception:
                 log.exception("Could not refresh card %d", card.index + 1)
-
-    def _remember_session(self):
-        """Keep a list of the open streams, so that the watchdog can bring back the same ones."""
-        streams = [card.stream for card in self._cards]
-        busy = self._remembering and not self._remembering.done()
-        if streams and streams != self._remembered and not busy:
-            self._remembering = BACKGROUND.submit(self._save_session, streams)
-
-    def _save_session(self, streams: list[PresetStream]):
-        try:
-            save_preset(self._session_file, streams)
-            self._remembered = streams
-        except OSError as exc:
-            log.debug("Could not save the open streams: %s", exc)
 
     def _apply_keep_running(self, wanted: bool):
         """In the background: Windows may take a few seconds."""
@@ -801,15 +868,17 @@ class MainWindow(QMainWindow):
     def _record_usage(self):
         if self._recording and not self._recording.done():
             return      # the disk does not answer; do not occupy another thread
-        snapshots = [self._monitor.snapshot(card.stream_id) for card in self._cards]
+        snapshots = [self._client.snapshot(i) for i in self._streams]
         fine = sum(s is not None and s.problem is None for s in snapshots)
-        health = self._monitor.health
+        health = self._client.health
         self._recording = BACKGROUND.submit(
             self._usage_log.write, len(snapshots), fine, health.pending, not health.error)
 
     def _show_mail_status(self):
-        health = self._monitor.health
-        if health.error:
+        health = self._client.health
+        if not self._client.connected:
+            text, color = f"⚠ {health.error}", RED if self._client.was_connected else TEXT_DIM
+        elif health.error:
             waiting = f" ({health.pending} waiting, retried automatically)" if health.pending else ""
             text, color = f"⚠ ALERT EMAILS ARE FAILING: {health.error}{waiting}", RED
         elif self._settings.smtp_enabled and self._settings.silence_alerts_enabled:
@@ -827,25 +896,12 @@ class MainWindow(QMainWindow):
         dialog.exec()
     
     def _on_config_changed(self, settings: Settings):
-        """The only place where settings change: everything that uses them is told here."""
+        """The options of this window were applied. The service tells the other windows."""
         if settings.keep_running != self._settings.keep_running and autostart.is_supported():
             BACKGROUND.submit(self._apply_keep_running, settings.keep_running)
-        self._settings = settings
-        self._timer.setInterval(self._settings.refresh_ms)
-        self._monitor.configure(settings)
+        self._client.configure(settings)
+        self._use_settings(settings)
         metering_std = self._standard
-        for card in self._cards:
-            card.apply_settings(settings, metering_std)
-        
-        # Update the metering standard label in the UI
-        self._metering_std_label.setText(f"📊 {metering_std.name}")
-        self._metering_std_label.setToolTip(
-            f"Active Metering Standard: {metering_std.name}\n"
-            f"Target LUFS: {metering_std.lufs_target:+.0f} (±{metering_std.lufs_tolerance:.0f} dB)\n"
-            f"Phase warning: < {metering_std.corr_warning:.1f}\n"
-            "Change in ⚙ Options"
-        )
-        
         QMessageBox.information(
             self,
             "Configuration Applied",
@@ -860,27 +916,58 @@ class MainWindow(QMainWindow):
             f"Problems are reported after {self._settings.alert_confirm_seconds} s."
         )
 
+    def _use_settings(self, settings: Settings):
+        """The only place where settings change: everything that uses them is told here."""
+        self._settings = settings
+        self._timer.setInterval(self._settings.refresh_ms)
+        metering_std = self._standard
+        for card in self._all_cards():
+            card.apply_settings(settings, metering_std)
+
+        # Update the metering standard label in the UI
+        self._metering_std_label.setText(f"📊 {metering_std.name}")
+        self._metering_std_label.setToolTip(
+            f"Active Metering Standard: {metering_std.name}\n"
+            f"Target LUFS: {metering_std.lufs_target:+.0f} (±{metering_std.lufs_tolerance:.0f} dB)\n"
+            f"Phase warning: < {metering_std.corr_warning:.1f}\n"
+            "Change in ⚙ Options"
+        )
+
     def _on_session_unlock(self):
         QTimer.singleShot(200, self._force_refresh_waveforms)
     
     def _force_refresh_waveforms(self):
-        for card in self._cards:
+        for card in self._all_cards():
             card._plot.repaint()
         self._refresh_all()
 
     def closeEvent(self, event):
-        if self._settings.keep_running and not self._session_ending:
-            answer = QMessageBox.question(
-                self, "Close LoudStream?",
-                "Monitoring and alert emails stop until you open LoudStream again or log in again.\n\n"
-                "Close it?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No)
-            if answer != QMessageBox.StandardButton.Yes:
-                event.ignore()
-                return
-        if self._heartbeat:
-            self._heartbeat.stop(closed_by_user=not self._session_ending)
+        stop = False        # the monitoring, not only this window
+        others = self._client.windows > 1
+        if not self._session_ending and not others:
+            stop = True
+            if self._settings.without_window and self._streams:
+                answer = QMessageBox.question(
+                    self, "Close the window?",
+                    "Go on monitoring without a window?\n\n"
+                    "Yes: monitoring and alert emails go on. Open LoudStream to see the streams again.\n"
+                    "No: monitoring stops.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+                    | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes)
+                if answer not in (QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No):
+                    event.ignore()
+                    return
+                stop = answer == QMessageBox.StandardButton.No
+            elif self._settings.keep_running:
+                answer = QMessageBox.question(
+                    self, "Close LoudStream?",
+                    "Monitoring and alert emails stop until you open LoudStream again or log in again.\n\n"
+                    "Close it?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No)
+                if answer != QMessageBox.StandardButton.Yes:
+                    event.ignore()
+                    return
 
         # ── Unregister Windows session notifications ─────────────────────────
         if IS_WINDOWS and self._wts_registered:
@@ -899,30 +986,13 @@ class MainWindow(QMainWindow):
         self._timer.stop()
         self._usage_timer.stop()
         self._stop_listening()
-        self._monitor.stop()
+        self._client.close(stop_service=stop)
         # Last safety net: no ffplay may outlive the window
         kill_all_ffplay()
         event.accept()
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
-def _log_system_info():
-    log.info("LoudStream %s, Python %s, %s %s %s", __version__, platform.python_version(),
-             platform.system(), platform.release(), platform.machine())
-    if not find_binary("ffplay"):
-        log.warning("ffplay not found: audio preview will not work")
-
-
-def _open_alert_store(data_dir: Path, messages: list[str]) -> AlertStore:
-    try:
-        return AlertStore(data_dir / "alerts.db")
-    except Exception as exc:
-        log.exception("Alert storage not usable")
-        messages.append(f"The alert storage in {data_dir} cannot be used ({exc}).\n"
-                        "Alerts work, but unsent emails will be lost when LoudStream closes.")
-        return AlertStore(Path(tempfile.mkdtemp(prefix="loudstream-")) / "alerts.db")
-
-
 def main():
     parser = argparse.ArgumentParser(description="LoudStream - Stream Audio Monitor")
     parser.add_argument(
@@ -936,15 +1006,15 @@ def main():
         default=None,
         help="Name of the preset or path to a CSV file (positional fallback)"
     )
+    parser.add_argument("--overview", action="store_true", help="Show all streams at a glance")
     args, unknown = parser.parse_known_args()
     preset_arg = args.preset or args.preset_pos
 
     data_dir = user_data_dir()
-    _setup_logging(data_dir)
-    _log_system_info()
-    if IS_WINDOWS:
-        # Lets the installer detect a running LoudStream. Freed by Windows when the process ends.
-        ctypes.windll.kernel32.CreateMutexW(None, False, "LoudStreamMutex")
+    setup_logging(data_dir, "window.log")
+    if not find_binary("ffplay"):
+        log.warning("ffplay not found: audio preview will not work")
+    hold_mutex()
     try:
         # v1.1 kept user data next to the program, or in a "customization" subfolder if read-only
         migrate_v11(data_dir, [data_dir / "customization", bundled("customization")])
@@ -952,11 +1022,14 @@ def main():
         log.exception("Could not copy the data of version 1.1")
     settings_store = SettingsStore(data_dir / "settings.json")
     settings = settings_store.load()
-    store = _open_alert_store(data_dir, settings_store.warnings)
-    monitor = Monitor(settings, store, Notifier(store, smtp_config(settings)))
+    if preset_arg and Path(preset_arg).is_file():
+        preset_arg = str(Path(preset_arg).resolve())    # the service has another working folder
+    # Without a preset: what has been monitored without a window
+    resume = not preset_arg and settings.without_window
 
     app = QApplication(sys.argv)
     app.setApplicationName("LoudStream")
+    collect_garbage_here(app)
 
     for icon_candidate in (
         BASE_DIR / "icons" / "LoudStream.ico",
@@ -979,11 +1052,11 @@ def main():
     palette.setColor(QPalette.ColorRole.Highlight, QColor(ACCENT2))
     app.setPalette(palette)
 
-    monitor.start()
-    heartbeat = Heartbeat(data_dir, lambda: monitor.is_running, login_session())
-    win = MainWindow(monitor, settings, settings_store, data_dir, preset_name=preset_arg, heartbeat=heartbeat)
+    client = ServiceClient(data_dir, lambda again: launch.start(
+        launch.service_for_window(data_dir, preset_arg, again or resume)))
+    client.open()
+    win = MainWindow(client, settings, settings_store, data_dir, preset_name=preset_arg, overview=args.overview)
     win.show()
-    heartbeat.start()
     sys.exit(app.exec())
 
 

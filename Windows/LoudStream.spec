@@ -39,6 +39,14 @@ w = Analysis(
     pathex=[os.path.join(project_root, 'src')],
 )
 
+# Without a window: loads FFmpeg, but not Qt
+h = Analysis(
+    [os.path.join(project_root, 'src', 'LoudStreamHeadless.py')],
+    pathex=[os.path.join(project_root, 'src')],
+    hiddenimports=['ctypes.wintypes'],
+    excludes=['PyQt6', 'pyqtgraph'],
+)
+
 exe = EXE(
     pyz,
     a.scripts,
@@ -67,13 +75,26 @@ watchdog_exe = EXE(
     upx=False,
     console=False,
 )
+headless_exe = EXE(
+    PYZ(h.pure),
+    h.scripts,
+    [],
+    exclude_binaries=True,
+    name='LoudStreamHeadless',
+    icon=os.path.join(spec_dir, 'icons', 'LoudStream.ico'),
+    upx=False,
+    console=False,
+)
 coll = COLLECT(
     exe,
+    headless_exe,
     watchdog_exe,
     a.binaries,
     a.datas,
     w.binaries,
     w.datas,
+    h.binaries,
+    h.datas,
     strip=False,
     upx=False,
     upx_exclude=[],

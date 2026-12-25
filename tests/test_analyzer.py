@@ -50,6 +50,12 @@ def test_noise_matches_itu_and_pyloudnorm():
     assert measured == pytest.approx(pyloudnorm.Meter(48000).integrated_loudness(audio), abs=0.1)
 
 
+def test_different_channels_for_a_long_time():
+    """The running sums are renewed every 100 blocks: also for each channel from its own history."""
+    audio = tone(-20, 12, right=0.3)
+    assert feed(AudioAnalyzer(), audio) == pytest.approx(itu_loudness(audio), abs=0.1)
+
+
 def test_antiphase_is_as_loud_as_in_phase():
     assert feed(AudioAnalyzer(), tone(-20, 4, right=-1.0)) == pytest.approx(-20, abs=0.1)
 

@@ -1,8 +1,10 @@
-"""The real window with a real stream and a real mail server."""
+"""The real window, connected to a real service with a real stream and a real mail server."""
 
+import gc
 import os
 import subprocess
 import sys
+import weakref
 
 import pytest
 
@@ -12,18 +14,25 @@ from fakes import wait_for  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 import LoudStream  # noqa: E402
+import LoudStreamHeadless  # noqa: E402
 from loudstream_core.alerts import State  # noqa: E402
+from loudstream_core.client import ServiceClient  # noqa: E402
 from loudstream_core.monitor import Monitor, smtp_config  # noqa: E402
 from loudstream_core.notifier import Notifier  # noqa: E402
+from loudstream_core.presets import PresetStream  # noqa: E402
+from loudstream_core.service import Service  # noqa: E402
 from loudstream_core.settings import Settings, SettingsStore  # noqa: E402
 from loudstream_core.store import AlertStore  # noqa: E402
 from loudstream_core.usage import read_rows  # noqa: E402
-from loudstream_gui.theme import RED  # noqa: E402
+from loudstream_gui.runtime import collect_garbage_here  # noqa: E402
+from loudstream_gui.theme import GREEN, RED  # noqa: E402
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def app():
-    return QApplication.instance() or QApplication([])
+    """One for all tests, as in the program: Qt may crash if a second one follows the first."""
+    app = QApplication.instance() or QApplication([])
+    yield app
 
 
 @pytest.fixture
@@ -32,20 +41,46 @@ def make_window(app, tmp_path, monkeypatch):
     for kind in ("warning", "information", "critical"):
         monkeypatch.setattr(QMessageBox, kind, lambda parent, title, text, *a: shown.append(text))
 
-    def make(settings=None, preset=None):
-        settings = settings or Settings()
+    services = []
+
+    def service(settings, preset=None, streams=()):
         store = AlertStore(tmp_path / "alerts.db")
         monitor = Monitor(settings, store, Notifier(store, smtp_config(settings)))
         monitor.start()
-        w = LoudStream.MainWindow(monitor, settings, SettingsStore(tmp_path / "settings.json"),
-                                  tmp_path, preset)
-        w.messages = shown
+        report, name = LoudStreamHeadless.read_streams(tmp_path, preset, or_default=True)
+        service = Service(monitor, settings, report.problems)
+        service.add(streams or report.streams, name)
+        service.open(tmp_path)
+        services.append((service, monitor))
+        return service
+
+    def make(settings=None, preset=None, streams=(), overview=False):
+        """The first window gets a service, like the real one."""
+        settings = settings or Settings()
+        if not services:
+            service(settings, preset, streams)
+        client = ServiceClient(tmp_path, lambda again: pytest.fail("there is a service"))
+        client.started_service = True
+        client.open()
+        w = LoudStream.MainWindow(client, settings, SettingsStore(tmp_path / "settings.json"), tmp_path,
+                                  preset, overview)
+        w.messages, w.service = shown, services[-1][0]
         w.show()
         windows.append(w)
+        assert until(app, lambda: client.connected and len(w._streams) == len(w.service.streams))
         return w
+    make.service = service
     yield make
     for w in windows:
+        w._settings = Settings()        # closes without a question
         w.close()
+    for service, monitor in services:
+        service.close()
+        monitor.stop()
+
+
+def cards(w):
+    return [w._cards[i] for i in w._streams if i in w._cards]
 
 
 def until(app, condition, timeout=30):
@@ -61,13 +96,14 @@ def test_outage_reaches_the_inbox_and_the_screen(app, make_window, station, serv
     (tmp_path / "presets" / "Default.csv").write_text(f"name;url;email\nRadio;{station.url};tech@radio.it\n")
     w = make_window(Settings(smtp_enabled=True, smtp_host=cfg.host, smtp_port=cfg.port, smtp_security="none",
                              smtp_from="m@radio.it", alert_confirm_seconds=10))
-    [card] = w._cards
+    [card] = w._cards.values()
     assert until(app, lambda: card._state is State.UP and card._lufs_label.text().startswith("LUFS"))
     assert "ON" in w._mail_status.text()
 
     w._record_usage()
-    assert until(app, lambda: [(x.streams, x.streams_ok, x.email_ok)
-                               for x in read_rows(tmp_path / "logs" / "usage.csv")[0]][1:] == [(1, 1, 1)])
+    record = tmp_path / "logs" / "usage-window.csv"
+    assert until(app, lambda: [(x.streams, x.streams_ok, x.email_ok) for x in read_rows(record)[0]][1:]
+                 == [(1, 1, 1)])
 
     station.mode = "silence"
     assert until(app, lambda: "SILENCE" in card._lufs_label.text())
@@ -91,7 +127,7 @@ def test_failing_mail_server_is_shown(app, make_window):
     w._add_streams()
     assert until(app, lambda: "FAILING" in w._mail_status.text())
     # Windows may take longer to refuse a connection than LoudStream to suspect this PC
-    assert until(app, lambda: w._cards[0]._in_error)
+    assert until(app, lambda: cards(w) and cards(w)[0]._in_error)
 
 
 def test_preset_problems_are_shown_at_startup(app, make_window, tmp_path):
@@ -125,14 +161,17 @@ def test_options_round_trip(app, make_window, tmp_path):
     dialog._apply()
     saved = SettingsStore(tmp_path / "settings.json").load()
     assert (saved.smtp_port, saved.smtp_security, saved.smtp_pass) == (587, "starttls", "secret")
-    assert w._monitor._settings is w._settings and w._settings.alert_confirm_seconds == 45
+    assert w._settings.alert_confirm_seconds == 45
+    assert until(app, lambda: w.service._monitor._settings == w._settings)
 
 
 def test_applied_options_reach_open_cards(app, make_window):
     """Without a global, a part that is not told would silently keep the old settings."""
     w = make_window()
+    other = make_window()
     w._url_input.setPlainText("http://127.0.0.1:1/a http://127.0.0.1:1/b")
     w._add_streams()
+    assert until(app, lambda: len(w._cards) == len(other._cards) == 2)
     dialog = LoudStream.OptionsDialog(w._settings, w._settings_store, w._standards, w)
     dialog.config_changed.connect(w._on_config_changed)
     dialog.display._refresh_slider.setValue(150)
@@ -141,8 +180,10 @@ def test_applied_options_reach_open_cards(app, make_window):
     dialog._apply()
     assert w._settings.probesize == 90_000 and w._timer.interval() == 150
     assert "s2" in w._metering_std_label.text()
-    for card in w._cards:
-        assert card._settings is w._settings and card._standard.lufs_target == -18
+    assert until(app, lambda: other._settings == w._settings)      # the other window follows
+    for window in (w, other):
+        for card in cards(window):
+            assert card._settings == w._settings and card._standard.lufs_target == -18
     # A second dialog starts from the new values
     again = LoudStream.OptionsDialog(w._settings, w._settings_store, w._standards, w)
     assert again._edited_settings() == w._settings
@@ -162,21 +203,24 @@ def test_cards_can_be_added_listened_removed(app, make_window, station):
     w = make_window()
     w._url_input.setPlainText(f"{station.url} {station.url} {station.url}?2 ftp://no")
     w._add_streams()
-    assert len(w._cards) == 2 and "already present" in w.messages[0]
-    w._cards[0].set_listening(True)
-    w._cards[0]._name_edit.setText("New name")
-    w._cards[0]._on_name_changed()
+    assert until(app, lambda: len(cards(w)) == 2) and "already present" in w.messages[0]
+    cards(w)[0].set_listening(True)
+    cards(w)[0]._name_edit.setText("New name")
+    cards(w)[0]._on_name_changed()
+    assert until(app, lambda: [s.name for s in w._streams.values()] == ["New name", ""])
     w._save_preset_to(w._preset_dir / "mine.csv")
-    w._remove_card(w._cards[0])
+    cards(w)[0].remove_requested.emit(cards(w)[0])
+    assert until(app, lambda: len(cards(w)) == 1 == len(w.service.streams))
     w._load_preset_file(w._preset_dir / "mine.csv", replace=True)
-    assert [c._custom_name for c in w._cards] == ["New name", ""]
+    assert until(app, lambda: [c._custom_name for c in cards(w)] == ["New name", ""])
+    assert w._selected_preset_path().stem == "mine"
 
 
 def test_error_in_a_slot_does_not_end_the_program(tmp_path):
     """PyQt6 aborts the process unless an excepthook is installed."""
     code = ("import LoudStream, pathlib, sys\n"
             "from PyQt6.QtCore import QCoreApplication, QTimer\n"
-            f"LoudStream._setup_logging(pathlib.Path({str(tmp_path)!r}))\n"
+            f"LoudStream.setup_logging(pathlib.Path({str(tmp_path)!r}))\n"
             "app = QCoreApplication([])\n"
             "QTimer.singleShot(0, lambda: 1 / 0)\n"
             "QTimer.singleShot(200, lambda: app.exit(7))\n"
@@ -187,33 +231,136 @@ def test_error_in_a_slot_does_not_end_the_program(tmp_path):
     assert "ZeroDivisionError" in (tmp_path / "logs" / "loudstream.log").read_text()
 
 
-def test_open_streams_are_remembered_for_the_watchdog(app, make_window, tmp_path):
-    w = make_window()
-    w._url_input.setPlainText("http://127.0.0.1:1/a http://127.0.0.1:1/b")
-    w._add_streams()
-    file = tmp_path / "last_session.csv"
-    assert until(app, lambda: file.exists() and "/b" in file.read_text())
-    w._close_all_streams()
-    w._remember_session()       # an empty window is not worth restoring
-    again = make_window(preset=str(file))
-    assert [c.url for c in again._cards] == ["http://127.0.0.1:1/a", "http://127.0.0.1:1/b"]
-    assert again._selected_preset_path() is None        # "Save" asks for a name
-
-
-@pytest.mark.parametrize("answer, shutdown, closes, recorded", [
-    (QMessageBox.StandardButton.No, False, False, []),
-    (QMessageBox.StandardButton.Yes, False, True, [True]),
-    (None, True, True, [False]),        # Windows is shutting down: nobody is asked
+@pytest.mark.parametrize("settings, answer, shutdown, closes, stops", [
+    ({}, None, False, True, True),
+    ({"keep_running": True}, "No", False, False, False),
+    ({"keep_running": True}, "Yes", False, True, True),
+    ({"keep_running": True}, None, True, True, False),      # Windows is shutting down: nobody is asked
+    ({"without_window": True}, "Yes", False, True, False),
+    ({"without_window": True}, "No", False, True, True),
+    ({"without_window": True}, "Cancel", False, False, False),
 ])
-def test_closing_a_watched_program(app, make_window, monkeypatch, answer, shutdown, closes, recorded):
-    calls = []
+def test_closing_the_last_window(app, make_window, monkeypatch, settings, answer, shutdown, closes, stops):
+    asked = []
 
-    class Heart:
-        def stop(self, closed_by_user): calls.append(closed_by_user)
-    monkeypatch.setattr(QMessageBox, "question", lambda *a: answer)
-    w = make_window(Settings(keep_running=True))
-    w._heartbeat = Heart()
+    def question(*_):
+        asked.append(True)
+        return QMessageBox.StandardButton[answer]
+    monkeypatch.setattr(QMessageBox, "question", question)
+    w = make_window(Settings(**settings), streams=[PresetStream("A", "http://127.0.0.1:1/a")])
     if shutdown:
         w._on_session_ending()
-    assert w.close() == closes and calls == recorded
-    w._settings = Settings()
+    assert w.close() == closes and w.service.stopped_by_user.is_set() == stops
+    assert bool(asked) == bool(answer)
+
+
+def test_closing_one_of_two_windows_stops_nothing(app, make_window, monkeypatch):
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: pytest.fail("no reason to ask"))
+    w, other = make_window(Settings(keep_running=True)), make_window(Settings(keep_running=True))
+    assert until(app, lambda: w._client.windows == 2)
+    assert w.close() and not w.service.stopped_by_user.is_set()
+    assert until(app, lambda: other._client.windows == 1 and other._client.connected)
+
+
+def test_pages_show_sixteen_streams_and_warn_about_the_others(app, make_window, station):
+    streams = [PresetStream(str(i), f"{station.url}?{i}") for i in range(17)]
+    w = make_window(Settings(alert_confirm_seconds=10),
+                    streams=[*streams, PresetStream("gone", "http://127.0.0.1:1/x")])
+    bar, ids = w._pages, list(w._streams)
+    assert [c.isVisible() for c in cards(w)] == [True] * 16      # the others are not even made
+    assert w._drawn == set(ids[:16])
+    assert until(app, lambda: "⚠ 1" in bar._buttons[1].text() and RED in bar._buttons[1].styleSheet())
+    assert "⚠" not in bar._buttons[0].text()
+
+    bar.choose(1)
+    assert [c.isVisible() for c in cards(w)] == [False] * 16 + [True] * 2
+    assert w._drawn == set(ids[16:])
+    assert until(app, lambda: w._cards[ids[16]]._lufs_label.text().startswith("LUFS"))
+    w.showMinimized()
+    assert until(app, lambda: w._drawn == set())
+    w.showNormal()
+    w._client.remove(*ids[16:])
+    assert until(app, lambda: len(w._streams) == 16)
+    assert bar.page == 0 and bar.isHidden() and all(c.isVisible() for c in cards(w))
+
+
+def test_overview_shows_every_stream_and_the_details_of_one(app, make_window, station):
+    w = make_window(Settings(alert_confirm_seconds=10), overview=True, streams=[
+        *(PresetStream(f"Radio {i}", f"{station.url}?{i}") for i in range(20)),
+        PresetStream("Rock & Roll", "http://127.0.0.1:1/x")])
+    tiles, ids = w._overview.tiles, list(w._streams)
+    assert w._cards == {} and until(app, lambda: all(tiles[i].isVisible() for i in ids))
+    assert until(app, lambda: GREEN in tiles[ids[0]].styleSheet() and RED in tiles[ids[20]].styleSheet())
+    assert tiles[ids[0]].text() == "Radio 0" and tiles[ids[20]].text() == "⚠ Rock && Roll"
+    assert w._drawn == set()        # no curves, no computing time
+
+    tiles[ids[3]].click()
+    card = w._overview.card
+    assert until(app, lambda: card._lufs_label.text().startswith("LUFS") and card._curves_shown)
+    assert w._drawn == {ids[3]}
+    card.remove_btn.click()         # closes the details, and never ends the monitoring
+    assert w._overview.card is None
+    tiles[ids[4]].click()
+    w._client.remove(ids[4])        # e.g. by another window
+    assert until(app, lambda: ids[4] not in w._overview.tiles)
+    assert w._overview.card is None and ids[3] in w.service.streams and len(w._overview.tiles) == 20
+
+    w._switch_view(False)
+    assert len(w._cards) == 16 and not w._overview.isVisible()
+
+
+def test_two_windows_show_the_same_streams(app, make_window, station):
+    w = make_window(streams=[PresetStream("A", station.url)])
+    other = make_window(overview=True)
+    [card], [tile] = cards(w), other._overview.tiles.values()
+    card._name_edit.setText("B")
+    card._on_name_changed()
+    assert until(app, lambda: tile.text() == "B")
+    w._client.add([PresetStream("C", station.url + "?2")])
+    assert until(app, lambda: len(w._cards) == len(other._overview.tiles) == 2)
+    assert until(app, lambda: station.connections == 2)     # received once, not once for each window
+
+
+def test_window_opened_with_another_preset_asks_first(app, make_window, monkeypatch, tmp_path):
+    (tmp_path / "presets").mkdir()
+    (tmp_path / "presets" / "new.csv").write_text("name,url\nNew,http://127.0.0.1:1/new\n")
+    w = make_window(streams=[PresetStream("A", "http://127.0.0.1:1/a")])
+    answers = [QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: answers.pop(0))
+    w._offer_preset("new")
+    assert [s.name for s in w._streams.values()] == ["A"]
+    w._offer_preset("new")
+    assert until(app, lambda: [s.name for s in w._streams.values()] == ["New"])
+    w._offer_preset("new")      # nothing to change: no question
+
+
+def test_lost_service_does_not_look_good(app, make_window, station, monkeypatch, tmp_path):
+    w = make_window(overview=True, streams=[PresetStream("A", station.url)])
+    [tile] = w._overview.tiles.values()
+    assert until(app, lambda: GREEN in tile.styleSheet())
+    monkeypatch.setattr(w._client, "_start", lambda again: (_ for _ in ()).throw(OSError("no file")))
+    service, monitor = w.service, w.service._monitor
+    service.close()
+    monkeypatch.setattr(service, "_answer", lambda *a: (_ for _ in ()).throw(OSError("crashed")))
+    assert until(app, lambda: GREEN not in tile.styleSheet() and "⚠" in w._mail_status.text())
+    monitor.stop()
+
+    make_window.service(Settings(), streams=[PresetStream("A", station.url)])
+    assert until(app, lambda: w._client.connected and GREEN in w._overview.tiles[1].styleSheet())
+
+
+def test_garbage_is_collected_by_the_thread_of_the_window(app):
+    """Another thread must not destroy parts of Qt."""
+    timer = collect_garbage_here(app, every_ms=20)
+    try:
+        assert not gc.isenabled()
+
+        class Loop:
+            pass
+        loop = Loop()
+        loop.itself, gone = loop, weakref.ref(loop)
+        del loop
+        assert until(app, lambda: gone() is None)
+    finally:
+        timer.stop()
+        gc.enable()

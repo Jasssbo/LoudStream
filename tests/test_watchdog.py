@@ -109,7 +109,11 @@ def test_first_use_starts_the_program_without_a_mail(rig):
 def test_program_that_does_not_start_is_reported_and_retried_slowly(rig):
     rig.run(20)
     rig.running = rig.starts = False
-    rig.run(360)                    # one hour
+    rig.run(30)
+    assert rig.mails == []          # it may still come back by itself
+    rig.run(18)
+    assert len(rig.mails) == 1      # after eight minutes at the latest
+    rig.run(312)                    # one hour in total
     assert 8 <= rig.started <= 15
     assert [subject for subject, _ in rig.mails] == ["[LoudStream ALERT] Monitoring has stopped"]
     rig.starts = True
@@ -245,3 +249,21 @@ def test_watchdog_closes_together_with_the_window(tmp_path):
     finally:
         process.kill()
         process.wait()
+
+
+def test_watchdog_starts_the_program_without_a_window_if_wanted(tmp_path):
+    program = LoudStreamWatchdog.Program(tmp_path)
+    assert "LoudStreamHeadless" not in " ".join(program.command())
+    SettingsStore(tmp_path / "settings.json").save(Settings(without_window=True))
+    assert "LoudStreamHeadless" in " ".join(program.command())
+
+
+@pytest.mark.parametrize("session, closed, headless", [
+    (login_session(), False, True),     # the window may still be open: no second one
+    ("an earlier login", False, False),
+    (login_session(), True, False)])
+def test_after_a_crash_only_the_monitoring_is_started(tmp_path, session, closed, headless):
+    heart = Heartbeat(tmp_path, lambda: True, session)
+    heart.stop(closed_by_user=True) if closed else heart.beat()
+    command = " ".join(LoudStreamWatchdog.Program(tmp_path).command())
+    assert ("LoudStreamHeadless" in command) == headless

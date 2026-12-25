@@ -12,7 +12,7 @@ import av
 import pytest
 from fakes import CERTIFICATE, mail_server, wait_for
 
-from loudstream_core import autostart, secrets
+from loudstream_core import autostart, launch, secrets
 from loudstream_core.heartbeat import read_beat
 from loudstream_core.tls import ffmpeg_options
 from loudstream_core.usage import read_rows
@@ -47,7 +47,6 @@ def check_outage(station, box, cfg, tmp_path):
     if sys.platform == "win32":
         env.pop("QT_QPA_PLATFORM", None)    # a real window
     program = subprocess.Popen([EXE], env=env)
-    log = home / "logs" / "loudstream.log"
     try:
         assert wait_for(lambda: station.connections or program.poll() is not None, 60)
         time.sleep(5)       # long enough to be up
@@ -56,10 +55,18 @@ def check_outage(station, box, cfg, tmp_path):
         station.mode = "tone"
         assert wait_for(lambda: len(box.messages) == 2, 40)
         assert program.poll() is None
+        service = read_beat(home).pid
+        assert service != program.pid
+        program.kill()                      # monitoring goes on without the window
+        program.wait(10)
+        station.mode = "silence"
+        assert wait_for(lambda: len(box.messages) == 3, 40)
     finally:
         program.kill()
         program.wait(10)
-        text = log.read_text(encoding="utf-8") if log.exists() else "no log file"
+        subprocess.run([Path(EXE).with_name(launch.EXE_NAMES[1]), "--stop"], check=True, timeout=30)
+        time.sleep(3)
+        text = "".join(f.read_text(encoding="utf-8") for f in (home / "logs").glob("*.log")) or "no log file"
         print(text)
     assert "DOWN" in box.messages[0][1]["Subject"] and "RECOVERED" in box.messages[1][1]["Subject"]
     assert "Traceback" not in text and "ffplay not found" not in text
@@ -104,6 +111,30 @@ def test_preview_verifies_certificates(serve, monkeypatch):
     assert "Invalid data" not in play(serve(answer, https=True))
 
 
+def test_program_without_a_window(station, server, tmp_path):
+    """Loads no Qt, receives in a child process and ends on request."""
+    box, cfg = server
+    home = tmp_path / "home"
+    (home / "presets").mkdir(parents=True)
+    (home / "presets" / "Default.csv").write_text(f"name,url,email\nRadio,{station.url},tech@radio.it\n")
+    (home / "settings.json").write_text(json.dumps({
+        "smtp_enabled": True, "smtp_host": cfg.host, "smtp_port": cfg.port, "smtp_security": "none",
+        "smtp_from": "m@radio.it", "alert_confirm_seconds": 10}))
+    exe = Path(EXE).with_name(launch.EXE_NAMES[1])
+    program = subprocess.Popen([exe])
+    try:
+        assert wait_for(lambda: station.connections == 1, 60)
+        time.sleep(5)
+        station.mode = "silence"
+        assert wait_for(lambda: len(box.messages) == 1, 40)
+        subprocess.run([exe, "--stop"], check=True, timeout=30)
+        assert program.wait(20) == 0
+    finally:
+        program.kill()
+        program.wait(10)
+        print((home / "logs" / "loudstream.log").read_text(encoding="utf-8"))
+
+
 WATCHDOG = Path(EXE).parent / (autostart.WATCHDOG_EXE if sys.platform == "win32" else "LoudStreamWatchdog")
 
 
@@ -121,7 +152,7 @@ def test_watchdog_brings_loudstream_back(station, server, tmp_path):
     (home / "last_session.csv").write_text(f"name,url,email\nRadio,{station.url},\n")
     (home / "settings.json").write_text(json.dumps({
         "smtp_enabled": True, "smtp_host": cfg.host, "smtp_port": cfg.port, "smtp_security": "none",
-        "smtp_from": "m@radio.it", "global_alert_email": "tech@radio.it"}))
+        "smtp_from": "m@radio.it", "global_alert_email": "tech@radio.it", "without_window": True}))
     env = dict(os.environ)
     if sys.platform == "win32":
         env.pop("QT_QPA_PLATFORM", None)
@@ -173,6 +204,7 @@ def test_windows_keeps_the_watchdog_running():
         assert pids("LoudStream.exe") == program        # not affected by the end of the watchdog
     finally:
         autostart.disable()
-        for pid in pids("LoudStream.exe"):
-            end(pid)
+        for name_ in launch.EXE_NAMES:
+            for pid in pids(name_):
+                end(pid)
     assert not autostart.is_enabled(WATCHDOG) and wait_for(lambda: not pids(name), 10)

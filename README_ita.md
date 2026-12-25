@@ -1,6 +1,6 @@
 # LoudStream
 
-Monitor in tempo reale per un massimo di 16 stream audio HTTP (MP3/AAC), pensato per radio e web radio.
+Monitor in tempo reale per un massimo di 124 stream audio HTTP (MP3/AAC), pensato per radio e web radio.
 Mostra forma d'onda, spettro, loudness short-term e correlazione stereo di ogni stream, e invia un'email quando uno stream cade, resta in silenzio o diventa instabile.
 
 ![Python](https://img.shields.io/badge/Python-3.12+-blue.svg)
@@ -15,11 +15,13 @@ Mostra forma d'onda, spettro, loudness short-term e correlazione stereo di ogni 
 
 ## Funzionalità
 
-- **Fino a 16 stream stereo insieme**, caricati da preset CSV. Funzionano anche i file salvati da Excel con `;`, e ogni riga inutilizzabile viene segnalata.
+- **Fino a 124 stream stereo insieme**, 16 per pagina, caricati da preset CSV. Funzionano anche i file salvati da Excel con `;`, e ogni riga inutilizzabile viene segnalata.
 - **Loudness short-term** (3 s, LUFS) con pesatura K ITU-R BS.1770, colorata rispetto a un target a scelta (EBU R128, AES77, Spotify, YouTube e altri).
 - **Correlazione stereo**, forma d'onda e spettro logaritmico a 256 punti (20 Hz - 20 kHz).
 - **Allarmi per caduta, silenzio e instabilità** via email, descritti sotto.
 - **Ascolto** di ogni stream tramite `ffplay`.
+- **Panoramica** di tutti gli stream in una schermata, con riquadri verdi, gialli e rossi e i dettagli di uno stream a portata di clic.
+- **Quante finestre vuoi, o nessuna**: il monitoraggio è un programma a sé, `LoudStreamHeadless`. Le finestre lo mostrano e lo comandano soltanto.
 - **Segreti negli indirizzi degli stream** (login, `?token=…` e simili) esclusi da email, log e finestra. Una chiave che fa parte del percorso non è riconoscibile.
 - **Password SMTP protetta**: DPAPI su Windows, portachiavi di sistema su Linux. Se nessuno dei due funziona, LoudStream chiede conferma prima di salvarla in chiaro.
 
@@ -36,6 +38,12 @@ Attiva **Options → Keep LoudStream running**. Un secondo piccolo programma, `L
 - comunica ai *destinatari globali* da quando a quando nulla è stato monitorato, oppure che LoudStream non si avvia. Se continua ad andare in crash, la terza email è l'ultima finché non ha funzionato per 15 minuti.
 
 Se chiudi LoudStream di persona, si chiude anche il guardiano, e restano chiusi entrambi finché non riapri LoudStream o non rifai il login. Dopo un aggiornamento apri LoudStream una volta: monitoraggio e guardiano ripartono solo allora. Per un PC che deve ripartire da solo dopo un blackout, attiva anche l'accesso automatico di Windows, preferibilmente con un utente senza diritti di amministratore. Non è coinvolto alcun servizio esterno.
+
+### Senza finestra
+
+`LoudStreamHeadless` (`LoudStreamHeadless.exe` su Windows) monitora e invia email senza finestra e senza Qt. Usa le impostazioni e i preset della finestra. Se non è già attivo lo avvia la finestra. Per tenerlo attivo senza finestra attiva **Options → Go on without a window**, oppure avvialo direttamente; i passaggi sono nella [guida](docs/GUIDE_ita.md#5-senza-finestra).
+
+Le finestre si collegano a lui e si possono aprire, chiudere o andare in crash senza interrompere il monitoraggio. Stream e opzioni cambiati in una finestra compaiono in tutte le altre. Possono collegarsi solo i programmi dello stesso utente sullo stesso PC.
 
 | Situazione | Cosa ricevi |
 | :--- | :--- |
@@ -60,7 +68,8 @@ Se chiudi LoudStream di persona, si chiude anche il guardiano, e restano chiusi 
 - Con il disco pieno gli allarmi continuano dalla memoria e la finestra mostra un avviso.
 - Più istanze di LoudStream dello stesso utente non inviano due volte lo stesso allarme.
 - Se le email non partono, la finestra lo segnala in rosso.
-- Se dentro LoudStream muore o si blocca la ricezione di uno stream o l'invio delle email, viene sostituita solo quella parte. Se l'archivio degli allarmi non risponde più, la finestra lo segnala e il guardiano, se attivo, riavvia LoudStream.
+- Se va in crash il programma di monitoraggio, una finestra aperta lo riavvia in pochi secondi con gli stessi stream. Nel frattempo nessuno stream appare verde.
+- Se dentro LoudStream muore o si blocca la ricezione di uno stream o l'invio delle email, viene sostituita solo quella parte. Gli stream sono ricevuti in processi separati, fino a 32 in ciascuno; se uno va in crash viene sostituito e la finestra continua. Se l'archivio degli allarmi non risponde più, la finestra lo segnala e il guardiano, se attivo, riavvia LoudStream.
 
 Scegli i valori adatti al tuo programma: 30 secondi di musica molto piano vengono segnalati come silenzio, e uno stream che alterna 40 s fermo e 40 s attivo invia un'email ogni volta.
 
@@ -75,10 +84,12 @@ stream_worker -> analyzer -> alerts -> notifier -> SMTP
                                    v
               monitor (li unisce tutti, thread proprio)
                                    |
-                      LoudStream.py (finestra PyQt6)
+              service (in LoudStreamHeadless.py)
+                                   |  connessione locale
+            finestre (LoudStream.py, PyQt6), quante ne vuoi
 ```
 
-Il nucleo di monitoraggio in `src/loudstream_core/` non dipende dalla finestra. Gli allarmi funzionano anche se la finestra è occupata o ridotta a icona, e ogni modulo ha i propri test.
+`receivers` esegue la ricezione in processi figli, così vengono usati tutti i core del processore. Il nucleo di monitoraggio in `src/loudstream_core/` non dipende dalla finestra. Gli allarmi funzionano anche se la finestra è occupata o ridotta a icona, e ogni modulo ha i propri test.
 
 ## Precisione misurata
 
@@ -96,7 +107,7 @@ Il nucleo di monitoraggio in `src/loudstream_core/` non dipende dalla finestra. 
 LoudStream non misura loudness integrato, loudness range o picchi, e non è un misuratore EBU Mode certificato.
 
 ```bash
-pip install -r requirements-dev.txt
+pip install --require-hashes -r requirements.lock
 pytest
 ```
 
@@ -110,12 +121,14 @@ I test provano anche la finestra reale con una radio locale e un server di posta
 LoudStream/
 ├── AGENTS.md, .agents/skills/    # guidance for AI coding agents
 ├── src/
-│   ├── LoudStream.py             # start here: main window
+│   ├── LoudStream.py             # a window
+│   ├── LoudStreamHeadless.py     # start here: the monitoring
 │   ├── LoudStreamWatchdog.py     # starts LoudStream again if it stops
 │   ├── loudstream_gui/           # PyQt6 widgets
 │   ├── loudstream_core/          # monitoring core, no GUI
 │   ├── requirements.txt
 │   └── customization/            # shipped defaults: standards.json, Default.csv
+├── requirements.lock             # exact versions for tests and builds, Python 3.12
 ├── tests/
 └── Windows/                      # PyInstaller spec, Inno Setup script, ffmpeg_bin/
 ```
@@ -211,7 +224,7 @@ Dipendenze principali contenute in [`src/requirements.txt`](src/requirements.txt
 È possibile compilare l'eseguibile sia dalla cartella `Windows/` che direttamente dalla root del progetto:
 
 ```powershell
-pip install -r src/requirements.txt -r Windows/requirements-build.txt
+pip install --require-hashes -r requirements.lock
 
 # Crea l'eseguibile dalla directory Windows
 cd Windows && pyinstaller LoudStream.spec
@@ -243,7 +256,10 @@ L'installer autoinstallante verrà generato in `Windows/Output/`.
 | **Sistema Operativo** | Windows 10 64-bit / Linux x86_64 | Windows 11 / Distribuzione Linux moderna |
 | **Python** | 3.12+ (solo build da sorgenti) | 3.12+ |
 | **RAM** | 4 GB | 8 GB |
+| **Processore** | 2 core | 4 core oltre i 60 stream |
 | **Spazio su Disco** | ~200 MB | 500 MB |
+
+Misurato con 124 stream MP3 locali da 128 kbps su un processore per notebook del 2012 (Intel i5-3210M, 2 core, Linux): circa 1,3 dei suoi 4 thread e 0,9 GB senza finestra, un po' più memoria con la panoramica, 1,8 thread e 1,1 GB con i misuratori, tutto in tempo reale. HTTPS, AAC e bitrate più alti richiedono di più. La rete deve reggere il bitrate di tutti gli stream: 124 × 128 kbps sono 16 Mbit/s senza interruzione.
 
 ---
 

@@ -20,7 +20,8 @@ from PyQt6.QtWidgets import (
 )
 
 from loudstream_core.alerts import Problem, State
-from loudstream_core.monitor import Monitor, fill_template
+from loudstream_core.client import ServiceClient
+from loudstream_core.monitor import fill_template
 from loudstream_core.presets import PresetStream
 from loudstream_core.privacy import hide_secrets
 from loudstream_core.settings import Settings
@@ -50,15 +51,15 @@ WAVEFORM_X = np.arange(WAVEFORM_HISTORY, dtype=np.float32)  # shared by all card
 
 
 class StreamCard(QFrame):
-    """Shows the snapshot of one stream. All decisions are taken by the monitor."""
+    """Shows the snapshot of one stream. All decisions are taken by the service."""
 
     remove_requested = pyqtSignal(object)
     listen_requested = pyqtSignal(object)   # emitted to start or stop listening
 
-    def __init__(self, monitor: Monitor, stream: PresetStream, index: int, settings: Settings,
-                 standard: MeteringStandard, parent=None, delay_ms: int = 0):
+    def __init__(self, monitor: ServiceClient, stream_id: int, stream: PresetStream, index: int,
+                 settings: Settings, standard: MeteringStandard, parent=None):
         super().__init__(parent)
-        self._monitor = monitor
+        self._monitor, self.stream_id = monitor, stream_id
         self.apply_settings(settings, standard)
         self.url = stream.url
         self._address = hide_secrets(stream.url)   # for display
@@ -76,8 +77,6 @@ class StreamCard(QFrame):
         self._display = DisplayData.empty()
 
         self._build_ui()
-        # Staggered start reduces network contention when loading many streams
-        self.stream_id = monitor.add(self.url, self._custom_name, self._email, delay_ms / 1000)
 
     def apply_settings(self, settings: Settings, standard: MeteringStandard):
         self._settings, self._standard = settings, standard
@@ -160,7 +159,8 @@ class StreamCard(QFrame):
         self._listen_btn.clicked.connect(lambda: self.listen_requested.emit(self))
 
         # Remove button
-        remove_btn = QPushButton("✕")
+        self.remove_btn = remove_btn = QPushButton("✕")
+        remove_btn.setToolTip("Stop monitoring this stream and remove it")
         remove_btn.setObjectName("closeBtn")
         remove_btn.setFixedSize(20, 20)
         remove_btn.setStyleSheet(f"""
@@ -372,15 +372,22 @@ class StreamCard(QFrame):
         self._listen_btn.setStyleSheet(self._listen_btn_style(active))
         self._update_border()
 
+    def set_name(self, name: str):
+        """Another window may have changed it."""
+        if name != self._custom_name and not self._name_edit.hasFocus():
+            self._custom_name = name
+            self._refresh_name_display()
+
     def _on_name_changed(self):
-        txt = self._name_edit.text().strip()
+        txt, before = self._name_edit.text().strip(), self._custom_name
         if txt.startswith("⚠"):
             txt = txt.lstrip("⚠").strip()
         if not txt or txt == self._short_url():
             self._custom_name = ""
         else:
             self._custom_name = txt
-        self._monitor.rename(self.stream_id, self._custom_name)
+        if self._custom_name != before:
+            self._monitor.rename(self.stream_id, self._custom_name)
         self._refresh_name_display()
 
     def _send_email(self):
@@ -400,9 +407,6 @@ class StreamCard(QFrame):
             QMessageBox.warning(self, "Email Error", f"Could not open email client:\n{e}")
 
     # ── Monitoring ────────────────────────────────────────────────────────────
-    def stop_stream(self):
-        self._monitor.remove(self.stream_id)
-
     def _set_border(self, color: str, width: int):
         if (color, width) == self._last_border:
             return
@@ -445,9 +449,22 @@ class StreamCard(QFrame):
         for curve in (self._curve_l, self._curve_r, self._spectrum_curve_l, self._spectrum_curve_r):
             curve.setData([], [], skipFiniteCheck=True)
 
+    def _show_nothing(self):
+        """Not monitored right now: old values would look as if all were well."""
+        self._state, self._problem, self._dead_channel = State.CHECKING, None, ""
+        self._update_border()
+        self._set_label(self._status_dot, "●", GRAY2)
+        self._set_label(self._lufs_label, "NO DATA", TEXT_DIM)
+        self._set_label(self._corr_label, "Φ ——", TEXT_DIM)
+        self._lufs_bar.setValue(0)
+        if self._curves_shown:
+            self._curves_shown = False
+            self._clear_curves()
+
     def refresh_display(self):
         snap = self._monitor.snapshot(self.stream_id)
         if snap is None:
+            self._show_nothing()
             return
         self._state, self._problem, self._dead_channel = snap.state, snap.problem, snap.dead_channel
         self._update_border()

@@ -1,6 +1,6 @@
 import pytest
 
-from loudstream_core.presets import PresetStream, is_valid_stream_url, load_preset, save_preset
+from loudstream_core.presets import MAX_STREAMS, PresetStream, is_valid_stream_url, load_preset, save_preset
 
 
 @pytest.mark.parametrize("raw", [
@@ -20,9 +20,9 @@ def test_spreadsheet_variants(tmp_path, raw):
 def test_every_skipped_row_is_explained(tmp_path):
     path = tmp_path / "p.csv"
     rows = ["name,url,email", "Bad,ftp://x/1", "A,http://a/0,nomail", "Dup,http://a/0"]
-    path.write_text("\n".join(rows + [f"S{i},http://a/{i}" for i in range(1, 18)]))
+    path.write_text("\n".join(rows + [f"S{i},http://a/{i}" for i in range(1, MAX_STREAMS + 2)]))
     report = load_preset(path)
-    assert len(report.streams) == 16
+    assert len(report.streams) == MAX_STREAMS
     assert len(report.problems) == 1 + 1 + 1 + 2
 
 

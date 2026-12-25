@@ -23,6 +23,7 @@ SESSION_FILE = "last_session.csv"     # the open streams, for a restart by the w
 # Older files are converted in SettingsStore.load; a new setting with a default needs no conversion.
 VERSION = 2     # 1: LoudStream 1.1, which wrote no version
 
+_PASSWORD_VARIABLE = "LOUDSTREAM_SMTP_PASS"
 SECURITY_MODES = ("ssl", "starttls", "none")
 _RANGES = {
     "probesize": (8000, 200000), "analyzeduration": (200000, 3000000), "refresh_ms": (20, 200),
@@ -53,6 +54,8 @@ class Settings:
     global_alert_email: str = ""
     keep_running: bool = False      # the watchdog starts LoudStream after a login or a crash
 
+    without_window: bool = False    # closing the window leaves LoudStreamHeadless running
+
     smtp_enabled: bool = False
     smtp_host: str = ""
     smtp_port: int = 465
@@ -81,7 +84,7 @@ class Settings:
     @property
     def password(self) -> str:
         """The environment variable wins, and is never written to disk."""
-        return os.environ.get("LOUDSTREAM_SMTP_PASS", self.smtp_pass)
+        return os.environ.get(_PASSWORD_VARIABLE, self.smtp_pass)
 
     def alert_policy(self) -> AlertPolicy:
         return AlertPolicy(confirm_sec=float(self.alert_confirm_seconds),
@@ -175,6 +178,8 @@ class SettingsStore:
         try:
             settings.smtp_pass = self._revealed_pass = secrets.reveal(self._stored_pass)
         except secrets.SecretUnavailable as exc:
+            if _PASSWORD_VARIABLE in os.environ:
+                return      # it is not needed
             self._warn(f"{exc}. Enter the password again in Options, or alert emails will fail.")
 
     def _warn(self, text: str) -> None:

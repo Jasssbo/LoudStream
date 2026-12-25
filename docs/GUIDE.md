@@ -8,11 +8,11 @@ For people who install and use LoudStream on Windows. [Versione italiana](GUIDE_
 2. The installer is not signed, so Windows may show "Windows protected your PC". If you downloaded it from the page above, choose **More info**, then **Run anyway**.
 3. Open LoudStream.
 
-**Update:** close LoudStream, run the new installer, then **open LoudStream again**. Nothing is monitored until you do. Your presets and settings are kept.
+**Update:** close LoudStream (with **Go on without a window**: open it, close it and answer **No**), run the new installer, then **open LoudStream again**. Nothing is monitored until you do. Your presets and settings are kept.
 
 ## 2. Add your streams
 
-1. Paste one or more `http://` or `https://` addresses into the field at the top and press **+ Add Stream**. The limit is 16 streams.
+1. Paste one or more `http://` or `https://` addresses into the field at the top and press **+ Add Stream**. The limit is 124 streams.
 2. Click the name on a card to change it.
 3. Press **💾 Save as…** and call the preset `Default`: LoudStream opens that one when it starts. If `Default` is already in the list, select it and press **💾 Overwrite**.
 
@@ -25,6 +25,12 @@ Radio Two,https://stream.example.com/two.aac,
 ```
 
 Files saved by Excel with `;` work too. LoudStream tells you about every row it cannot use.
+
+**See them all:** press **▦ Overview**. Every stream is a tile with its name: green is on air, red with `⚠` is down or unstable, yellow with `?` has a problem that is not confirmed yet, grey is not monitored right now. Click a tile for the level, waveform and reason.
+
+**See the details:** press **▤ Meters**. It shows 16 streams at a time; choose the others with the page buttons, or with Page Up and Page Down. A red button with `⚠ 2` means that two streams on that page are down or unstable.
+
+**Two windows:** press **⧉ New window** or open LoudStream again, for example with the overview on one screen and the meters on the other. All windows show the same streams and the same options. The streams are received only once.
 
 ## 3. Turn on the emails
 
@@ -48,7 +54,43 @@ Last check: add a wrong address, for example `http://example.com/test`. An alert
 
 **While the PC is off or without a connection, nobody is warned.** LoudStream reports the interruption when it is back.
 
-## 5. Read a card
+## 5. Without a window
+
+For a PC without a screen, or to save computing time. Monitoring and emails are the same.
+
+**Windows**
+
+1. Open LoudStream once, for example over Remote Desktop. Load your streams with **📂 Open file…**, save them as `Default`, and set up the emails (parts 2 and 3).
+2. In the options tick **Go on without a window (when the window is closed)**. Also tick **Keep LoudStream running (start after login and after a crash)**: it then starts without a window. Windows must still log in by itself.
+3. Close the window and answer **Yes**.
+4. Restart the PC and check with the overview that all streams are back.
+
+To see or change the streams, open LoudStream at any time: monitoring goes on without interruption. To end it, close the last window and answer **No**, or run `LoudStreamHeadless.exe --stop`.
+
+**Linux server**
+
+Copy `settings.json` and `presets/Default.csv` from `~/.config/LoudStream` of a PC with a window. At its start the program monitors `Default.csv`. If the server has a desktop, a window of the same user shows and changes the streams; press **💾 Overwrite** to keep a change after a restart. The password cannot be copied: write `LOUDSTREAM_SMTP_PASS=…` into `~/.config/LoudStream/smtp.env` and protect the file with `chmod 600`. This service starts it at boot and after a crash; adapt the paths:
+
+```ini
+# ~/.config/systemd/user/loudstream.service
+[Service]
+ExecStart=%h/LoudStream/.venv/bin/python %h/LoudStream/src/LoudStreamHeadless.py
+EnvironmentFile=-%h/.config/LoudStream/smtp.env
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user enable --now loudstream
+sudo loginctl enable-linger $USER
+```
+
+Problems at the start, such as an unusable row of the preset, are sent to the global recipients. Everything else is in `logs/loudstream.log`.
+
+## 6. Read a card
 
 | You see | Meaning |
 |---|---|
@@ -62,7 +104,7 @@ Last check: add a wrong address, for example `http://example.com/test`. An alert
 
 A yellow dot means that the problem is not confirmed yet. A red dot means that the stream is down or unstable. Hold the mouse over the name to read the reason. **▶** plays the stream on this PC.
 
-## 6. If something is wrong
+## 7. If something is wrong
 
 | Problem | What to do |
 |---|---|
@@ -73,9 +115,9 @@ A yellow dot means that the problem is not confirmed yet. A red dot means that t
 | A station uses only one channel on purpose | Untick **Also report if one stereo channel is silent for a minute**. This applies to all streams |
 | LoudStream does not come back after a restart | Check the option in part 4 and that Windows logs in by itself |
 
-The log files are in `%LOCALAPPDATA%\LoudStream\logs`. `usage.csv` there records memory and threads every 10 minutes; it holds only numbers and times. For help, open an [issue](https://github.com/Jasssbo/LoudStream/issues) with the version number and the relevant log lines. Issues are public: remove private addresses first. Never post `settings.json` or your presets.
+The log files are in `%LOCALAPPDATA%\LoudStream\logs`: `loudstream.log` for the monitoring, `window.log` for the windows. `usage.csv` there records memory and threads every 10 minutes; it holds only numbers and times. For help, open an [issue](https://github.com/Jasssbo/LoudStream/issues) with the version number and the relevant log lines. Issues are public: remove private addresses first. Never post `settings.json` or your presets.
 
-## 7. What LoudStream is not
+## 8. What LoudStream is not
 
 - It is not a certified EBU Mode meter, and it does not measure peaks or integrated loudness.
 - It checks what this PC receives. A listener elsewhere may have a problem that it cannot see.

@@ -10,7 +10,7 @@ import pytest
 from fakes import encode, wait_for
 
 from loudstream_core import notifier
-from loudstream_core.alerts import Problem, StreamAlertState
+from loudstream_core.alerts import AlertPolicy, EventKind, Problem, StreamAlertState
 from loudstream_core.retry_policy import USER_AGENT
 from loudstream_core.settings import Settings
 from loudstream_core.store import AlertStore, NewMail
@@ -87,6 +87,46 @@ def test_encoder_replaced_by_another_codec_reconnects(serve):
         assert wait_for(lambda: worker.reading().connected and worker.error == "")
     finally:
         worker.stop()
+
+
+@pytest.mark.parametrize("later, expected", [
+    (None, {EventKind.SETTLED}),                        # cut once: nobody is told
+    (3000, {EventKind.DOWN, EventKind.UNSTABLE}),       # each connection brings 0.2 s of audio
+    (300, {EventKind.DOWN}),                            # less than one frame: never any audio
+])
+def test_truncated_stream(serve, later, expected):
+    """The server announces more than it sends, and ends the first connection inside a frame."""
+    data = encode("libmp3lame", "mp3", 4)
+    connections = []
+
+    def answer(request):
+        connections.append(1)
+        request.send_response(200)
+        request.send_header("Content-Length", str(10 ** 9))
+        request.end_headers()
+        if len(connections) == 1:
+            body, times = data[:len(data) // 2 + 7], 1
+        else:
+            body, times = data[:later], 1 if later else 10
+        for _ in range(times):
+            for i in range(0, len(body), len(data) // 40):
+                request.wfile.write(body[i:i + len(data) // 40])
+                time.sleep(0.09)
+
+    confirm = 5
+    worker, events = StreamWorker(serve(answer), Settings(alert_confirm_seconds=confirm)), []
+    rules = StreamAlertState(time.monotonic(), AlertPolicy(confirm_sec=confirm))
+
+    def told():
+        events.extend(e.kind for e in rules.update(worker.reading(), time.monotonic()))
+        return bool(events)
+    worker.start()
+    try:
+        assert wait_for(told, 25)
+    finally:
+        worker.stop()
+    assert len(connections) > 1 and worker.reading().last_audio is not None
+    assert len(events) == 1 and events[0] in expected
 
 
 def test_slow_confirmation_does_not_repeat_the_email(server, tmp_path, clock, monkeypatch):

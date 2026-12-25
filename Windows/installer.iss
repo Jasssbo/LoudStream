@@ -70,6 +70,7 @@ Name: "startmenuicon"; Description: "{cm:CreateStartMenu}"; GroupDescription: "{
 
 [Files]
 Source: "{#SourceApp}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceApp}\LoudStreamHeadless.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceApp}\LoudStreamWatchdog.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceApp}\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceFfmpeg}\ffplay.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -98,6 +99,7 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}
 ; First, or it would start LoudStream again
 Filename: "powershell.exe"; Parameters: "-NoProfile -Command ""{#RemoveTask}"""; Flags: runhidden; RunOnceId: "RemoveTask"
 Filename: "taskkill"; Parameters: "/F /IM LoudStreamWatchdog.exe"; Flags: runhidden; RunOnceId: "KillWatchdog"
+Filename: "taskkill"; Parameters: "/F /IM LoudStreamHeadless.exe"; Flags: runhidden; RunOnceId: "KillHeadless"
 Filename: "taskkill"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden nowait; RunOnceId: "KillApp"
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\logs"

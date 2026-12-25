@@ -84,19 +84,24 @@ def _windows() -> tuple[int, int]:
 
 class UsageLog:
     def __init__(self, path: Path, clock: Callable[[], float] = time.monotonic,
-                 wall: Callable[[], float] = time.time):
+                 wall: Callable[[], float] = time.time,
+                 children: Callable[[], tuple[Usage, float]] = lambda: (Usage(0, 0, 0), 0.0)):
         self.path = Path(path)
         self._clock, self._wall = clock, wall
         self._began = self._last = clock()
+        self._children = children       # their memory etc. and processor seconds
         self._cpu = time.process_time()
 
     def write(self, streams: int, streams_ok: int, mails_waiting: int, email_ok: bool) -> None:
         """Never raises: nothing may depend on these numbers. May wait for the disk."""
         try:
-            now, cpu = self._clock(), time.process_time()
-            busy = 100 * (cpu - self._cpu) / max(now - self._last, 1.0)
+            children, children_cpu = self._children()
+            now, cpu = self._clock(), time.process_time() + children_cpu
+            busy = 100 * max(cpu - self._cpu, 0.0) / max(now - self._last, 1.0)
             self._last, self._cpu = now, cpu
-            used = measure()
+            own = measure()
+            used = Usage(own.memory_mb + children.memory_mb, own.threads + children.threads,
+                         own.handles + children.handles)
             self._append(Row(
                 time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self._wall())), os.getpid(),
                 int((now - self._began) / 60), used.memory_mb, used.threads, used.handles, round(busy),
@@ -144,7 +149,7 @@ def summarise(rows: list[Row]) -> tuple[str, bool]:
         for a, b in zip(run, run[1:], strict=False):
             if b.uptime_min - a.uptime_min > _GAP_MIN:
                 problems.append(f"no rows for {b.uptime_min - a.uptime_min} min after {a.time}: "
-                                "the window did not react, or the PC was asleep")
+                                "LoudStream did not react, or the PC was asleep")
 
     longest = max(runs, key=lambda run: run[-1].uptime_min - run[0].uptime_min, default=[])
     lasted = longest[-1].uptime_min - longest[0].uptime_min if longest else 0

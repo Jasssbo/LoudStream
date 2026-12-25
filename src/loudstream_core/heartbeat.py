@@ -50,6 +50,11 @@ class Heartbeat:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
+    @property
+    def written(self) -> bool:
+        """The file has named this process. False while the disk is full."""
+        return self._written
+
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="heartbeat", daemon=True)
         self._thread.start()

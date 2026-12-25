@@ -291,3 +291,19 @@ def test_an_answer_of_the_server_is_told_from_a_dead_connection(serve):
             assert (worker.answered_at is not None) == answers
         finally:
             worker.stop()
+
+
+def test_hidden_stream_is_measured_but_not_drawn(clock):
+    worker = StreamWorker("http://x.test/", Settings(), clock)
+    sound = (np.random.default_rng(1).normal(0, 3000, (4800, 2))).astype(np.int16)
+    worker.shown = False
+    display = DisplayData.empty()
+    for _ in range(20):
+        clock.now += 0.1
+        worker.process(sound)
+    assert worker.levels.short_term_lufs > -40 and worker.reading().loud_total > 1
+    assert not worker.copy_display(display)
+    worker.shown = True
+    clock.now += 1
+    worker.process(sound)
+    assert worker.copy_display(display) and display.waveform.any() and display.spectrum.max() > -80

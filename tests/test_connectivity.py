@@ -1,4 +1,6 @@
+import contextlib
 import socket
+import types
 
 import pytest
 
@@ -70,6 +72,14 @@ def test_real_probe():
         port = listening.getsockname()[1]
         assert probe("127.0.0.1", port) == LOCAL
     assert probe("127.0.0.1", port) is False
+
+
+@pytest.mark.parametrize("address, answer", [("93.184.216.34", True), ("192.168.1.5", LOCAL)])
+def test_probe_tells_a_server_outside_from_a_local_one(monkeypatch, address, answer):
+    """If a server outside did not count, this PC would look offline and real alerts would be held back."""
+    connection = contextlib.nullcontext(types.SimpleNamespace(getpeername=lambda: (address, 465)))
+    monkeypatch.setattr(socket, "create_connection", lambda *args, **options: connection)
+    assert probe("mail.x.it", 465) == answer
 
 
 def test_local_mail_server_does_not_prove_that_the_internet_works():

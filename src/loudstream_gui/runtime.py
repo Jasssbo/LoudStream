@@ -1,10 +1,13 @@
 """Where the program's own files are, and a small pool for background work."""
 
 import atexit
+import gc
 import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+from PyQt6.QtCore import QObject, QTimer
 
 from .platform_windows import IS_WINDOWS
 
@@ -25,3 +28,12 @@ def find_binary(name: str) -> str | None:
     """Prefer the copy shipped by the Windows installer, then PATH."""
     shipped = BASE_DIR / (f"{name}.exe" if IS_WINDOWS else name)
     return str(shipped) if shipped.is_file() else shutil.which(name)
+
+
+def collect_garbage_here(parent: QObject, every_ms: int = 5000) -> QTimer:
+    """Python collects in whatever thread happens to run, but parts of Qt must be destroyed in this one."""
+    gc.disable()
+    timer = QTimer(parent)
+    timer.timeout.connect(lambda: gc.collect())
+    timer.start(every_ms)
+    return timer

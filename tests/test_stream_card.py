@@ -23,9 +23,6 @@ class FakeMonitor:
     shown = None
     renamed = None
 
-    def add(self, *args):
-        return 1
-
     def snapshot(self, stream_id):
         return self.shown
 
@@ -39,7 +36,7 @@ class FakeMonitor:
 @pytest.fixture
 def card():
     app = QApplication.instance() or QApplication([])
-    card = StreamCard(FakeMonitor(), PresetStream("", "http://x.test/radio", ""), 0, Settings(),
+    card = StreamCard(FakeMonitor(), 1, PresetStream("", "http://x.test/radio", ""), 0, Settings(),
                       MeteringStandard("R128", -23))
     card.app = app  # keep the application alive as long as the card
     return card
@@ -93,7 +90,8 @@ def test_warning_sign_never_becomes_part_of_the_name(card):
 def test_password_in_the_address_is_not_shown():
     app = QApplication.instance() or QApplication([])
     url = "http://me:hunter2@x.test/radio"
-    card = StreamCard(FakeMonitor(), PresetStream("", url, ""), 0, Settings(), MeteringStandard("R128", -23))
+    card = StreamCard(FakeMonitor(), 1, PresetStream("", url, ""), 0, Settings(),
+                      MeteringStandard("R128", -23))
     show(card, State.DOWN, Problem.DISCONNECTED, 40, error="refused")
     assert "x.test/radio" in card._name_edit.text()
     assert "hunter2" not in card._name_edit.text() + card._name_edit.toolTip()
@@ -102,9 +100,19 @@ def test_password_in_the_address_is_not_shown():
     assert app
 
 
-def test_removed_stream_is_ignored(card):
+def test_without_data_nothing_looks_good(card):
+    show(card, State.UP)
     card._monitor.shown = None
     card.refresh_display()
+    assert card._lufs_label.text() == "NO DATA" and card._status_dot.property("shown_color") != GREEN
+    assert not card._curves_shown
+
+
+def test_name_from_another_window(card):
+    card.set_name("Radio Two")
+    assert card._name_edit.text() == "Radio Two" and card._monitor.renamed is None
+    card._on_name_changed()
+    assert card._monitor.renamed is None        # nothing was edited here
 
 
 def test_silent_channel_is_marked(card):

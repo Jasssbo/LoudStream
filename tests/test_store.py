@@ -1,5 +1,7 @@
 import multiprocessing
 import sqlite3
+import stat
+import sys
 
 import pytest
 
@@ -65,6 +67,13 @@ def test_clock_set_back_does_not_block_mail(path, clock):
     s.claim_due()
     clock.now += 3
     assert len(s.claim_due()) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_file_is_private(path):
+    """It holds recipients and the text of the emails."""
+    AlertStore(path)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 def test_damaged_database_is_kept_and_replaced(path):
