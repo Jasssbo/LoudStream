@@ -114,6 +114,32 @@ def test_nothing_to_monitor_is_told_once(home, start, server):
     assert AlertStore(home / "alerts.db").pending() == 0
 
 
+def test_damaged_settings_do_not_turn_the_emails_off(home, start, server):
+    box, cfg = server
+    file = home / "settings.json"
+    file.write_text(json.dumps({
+        "smtp_enabled": True, "smtp_host": cfg.host, "smtp_port": cfg.port, "smtp_security": "none",
+        "smtp_from": "m@radio.it", "global_alert_email": "tech@radio.it"}))
+    first = start()
+    assert wait_for(lambda: is_owner(home, first), 30)
+    first.kill()
+    first.wait(10)
+    file.write_text('{"smtp_enabled": tru')
+    second = start()
+    assert wait_for(lambda: box.messages, 30)
+    assert "last good" in box.messages[0][1].get_content()
+    assert wait_for(lambda: is_owner(home, second), 30)
+
+
+def test_without_usable_settings_it_does_not_pretend_to_monitor(home, start):
+    """Emails would be off, and nobody would know. The system tries again and shows the failure."""
+    (home / "settings.json").write_text('{"smtp_enabled": tru')
+    for _ in range(2):
+        assert start().wait(30) == 1
+    assert "settings" in (home / "logs" / "loudstream.log").read_text().lower()
+    assert read_beat(home) is None
+
+
 def test_started_by_a_window_it_waits_for_the_first_stream(home, station):
     """The whole way: the window starts it, configures it, survives its crash and ends it."""
     (home / "presets" / "Default.csv").unlink()

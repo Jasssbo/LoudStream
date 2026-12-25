@@ -23,6 +23,8 @@ SESSION_FILE = "last_session.csv"     # the open streams, for a restart by the w
 # Older files are converted in SettingsStore.load; a new setting with a default needs no conversion.
 VERSION = 2     # 1: LoudStream 1.1, which wrote no version
 
+_READ_TRIES, _READ_AGAIN_SEC = 5, 0.2
+
 _PASSWORD_VARIABLE = "LOUDSTREAM_SMTP_PASS"
 SECURITY_MODES = ("ssl", "starttls", "none")
 _RANGES = {
@@ -132,29 +134,41 @@ class SettingsStore:
 
     def __init__(self, path: Path):
         self.path = Path(path)
+        self._good_path = self.path.with_name("settings.last-good.json")
+        self.usable = True      # False: neither the file nor its copy; then the emails are off
         self.warnings: list[str] = []
         self._newer: tuple[Path, str] | None = None     # file of a newer LoudStream: where to keep it
         self._stored_pass = ""      # exactly as in the file
         self._revealed_pass = ""    # what it decrypted to
 
-    def load(self) -> Settings:
+    def load(self, repair: bool = True) -> Settings:
+        """If the file cannot be used, the last good settings are. ``repair``: put them in its place.
+
+        Only the window repairs, because it tells the user. Every other program leaves the file alone
+        and finds the problem again, until somebody has seen it.
+        """
         settings = Settings()
-        if not self.path.exists():
-            return settings
+        self.usable = True
         try:
-            text = self.path.read_text(encoding="utf-8")
-            data = json.loads(text)
-            if not isinstance(data, dict):
-                raise ValueError("not a settings file")
-        except OSError as exc:
-            self._warn(f"Settings could not be read ({exc}). Defaults are in use: alert emails are OFF.")
+            text = self._read()
+            data = self._parse(text)
+        except FileNotFoundError:
             return settings
-        except ValueError as exc:
-            backup = self.path.with_name(f"{self.path.name}.{int(time.time())}.bak")
-            os.replace(self.path, backup)
-            self._warn(f"The settings file was damaged ({exc}) and has been kept as {backup.name}. "
-                       "Defaults are in use: alert emails are OFF until you configure them again.")
-            return settings
+        except (OSError, ValueError) as exc:
+            fault = (f"The settings could not be read ({exc})" if isinstance(exc, OSError)
+                     else f"The settings file is damaged ({exc})")
+            good = self._last_good()
+            if repair and not isinstance(exc, OSError):
+                fault += self._put_aside(good)
+            if good is None:
+                self.usable = False
+                self._warn(f"{fault}. Defaults are in use: alert emails are OFF until you configure them "
+                           "again.")
+                return settings
+            self._warn(f"{fault}. The last good settings are in use. Please check them.")
+            text, data = good, self._parse(good)
+        else:
+            self._keep_good(text)
         version = _version(data)
         if version > VERSION:
             backup = self.path.with_name(f"{self.path.name}.v{version}.bak")
@@ -163,6 +177,51 @@ class SettingsStore:
                        f"version are ignored. If you save, the newer file is kept as {backup.name}.")
         self._apply(settings, _from_v11(data) if version == 1 else data)
         return settings
+
+    def _read(self) -> str:
+        """Another program, e.g. a virus scanner, can hold the file for a moment."""
+        for _ in range(_READ_TRIES - 1):
+            try:
+                return self.path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                raise
+            except OSError:
+                time.sleep(_READ_AGAIN_SEC)
+        return self.path.read_text(encoding="utf-8")
+
+    @staticmethod
+    def _parse(text: str) -> dict:
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError("not a settings file")
+        return data
+
+    def _last_good(self) -> str | None:
+        try:
+            text = self._good_path.read_text(encoding="utf-8")
+            self._parse(text)
+            return text
+        except (OSError, ValueError):
+            return None
+
+    def _keep_good(self, text: str) -> None:
+        try:
+            if self._last_good() != text:
+                write_atomic(self._good_path, text)
+        except OSError as exc:
+            log.warning("Could not keep a copy of the settings: %s", exc)
+
+    def _put_aside(self, good: str | None) -> str:
+        """Keep the damaged file under another name. Returns what to add to the message."""
+        backup = self.path.with_name(f"{self.path.name}.{int(time.time())}.bak")
+        try:
+            os.replace(self.path, backup)
+            if good is not None:
+                write_atomic(self.path, good)
+        except OSError as exc:
+            log.error("The settings file could not be repaired: %s", exc)
+            return ""
+        return f" and has been kept as {backup.name}"
 
     def _apply(self, settings: Settings, data: dict) -> None:
         for f in fields(Settings):
@@ -204,7 +263,9 @@ class SettingsStore:
             self._newer = None
         data = {"version": VERSION} | {f.name: getattr(settings, f.name) for f in fields(Settings)}
         data["smtp_pass"] = self._protected(settings)
-        write_atomic(self.path, json.dumps(data, indent=2, ensure_ascii=False))
+        text = json.dumps(data, indent=2, ensure_ascii=False)
+        write_atomic(self.path, text)
+        self._keep_good(text)
         self._stored_pass, self._revealed_pass = data["smtp_pass"], settings.smtp_pass
 
 

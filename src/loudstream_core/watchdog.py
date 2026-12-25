@@ -136,7 +136,7 @@ class Reporter:
 
     def process(self, loudstream_is_down: bool) -> None:
         if self._waiting:
-            settings = SettingsStore(self._folder / "settings.json").load()
+            settings = SettingsStore(self._folder / "settings.json").load(repair=False)
             recipients = ", ".join(split_recipients(settings.global_alert_email)[0])
             if not (settings.smtp_enabled and settings.silence_alerts_enabled and recipients):
                 log.warning("Not reported, because no global recipient is set or email is off")

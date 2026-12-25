@@ -90,7 +90,7 @@ systemctl --user enable --now loudstream
 sudo loginctl enable-linger $USER
 ```
 
-I problemi all'avvio, come una riga inutilizzabile del preset, vengono inviati ai destinatari globali. Tutto il resto è in `logs/loudstream.log`.
+I problemi all'avvio, come una riga inutilizzabile del preset o un errore di battitura in `settings.json`, vengono inviati ai destinatari globali. Dopo un errore simile valgono le ultime impostazioni corrette; se non ce ne sono ancora, il programma termina con un errore. Tutto il resto è in `logs/loudstream.log`.
 
 ## 6. Leggere una scheda
 
@@ -117,7 +117,7 @@ Il punto giallo indica un problema non ancora confermato, quello rosso uno strea
 | Una stazione usa apposta un solo canale | Togli la spunta a **Also report if one stereo channel is silent for a minute**. Vale per tutti gli stream |
 | LoudStream non riparte dopo un riavvio | Controlla l'opzione della parte 4 e che Windows faccia il login da solo |
 
-I log sono in `%LOCALAPPDATA%\LoudStream\logs`: `loudstream.log` per il monitoraggio, `window.log` per le finestre. Lì `usage.csv` registra memoria e thread ogni 10 minuti; contiene solo numeri e orari. Per chiedere aiuto apri una [segnalazione](https://github.com/Jasssbo/LoudStream/issues) con il numero di versione e le righe di log che servono. Le segnalazioni sono pubbliche: togli prima gli indirizzi privati. Non pubblicare mai `settings.json` o i tuoi preset.
+I log sono in `%LOCALAPPDATA%\LoudStream\logs`: `loudstream.log` per il monitoraggio, `window.log` per le finestre. Lì `usage.csv` registra memoria e thread ogni 10 minuti; contiene solo numeri e orari. Per chiedere aiuto apri una [segnalazione](https://github.com/Jasssbo/LoudStream/issues) con il numero di versione e le righe di log che servono. Le segnalazioni sono pubbliche: togli prima gli indirizzi privati. Non pubblicare mai `settings.json`, la sua copia `settings.last-good.json` o i tuoi preset.
 
 ## 8. Cosa LoudStream non è
 

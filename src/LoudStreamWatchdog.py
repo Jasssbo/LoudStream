@@ -29,8 +29,8 @@ class Program:
         """The window only if the user expects one after a login. Later, an open window is still there."""
         beat = read_beat(self._data_dir)
         crashed = beat is not None and not beat.closed and beat.session == login_session()
-        headless = crashed or SettingsStore(self._data_dir / "settings.json").load().without_window
-        return launch.command(self._data_dir, headless)
+        settings = SettingsStore(self._data_dir / "settings.json").load(repair=False)
+        return launch.command(self._data_dir, headless=crashed or settings.without_window)
 
     def start(self) -> None:
         self._process = launch.start(self.command())

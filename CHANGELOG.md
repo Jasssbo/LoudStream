@@ -28,6 +28,7 @@ What changes for the people who use LoudStream. The newest version is first.
 ### Fixed
 - No repeated email after loading a preset again during an outage, or from several open LoudStream windows.
 - A malformed answer from a server, a locked or full disk, or a damaged preset no longer stops the monitoring or the start.
+- A damaged or unreadable settings file no longer turns the emails off: the last good settings are used, and you are told.
 - A receiver or email sender that dies or hangs is replaced.
 
 ### Security

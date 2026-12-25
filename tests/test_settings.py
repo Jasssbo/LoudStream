@@ -39,6 +39,80 @@ def test_damaged_file_is_kept_and_reported(path):
     assert "smtp_enabled" in backup.read_text()
 
 
+def unreadable(monkeypatch, path, times=10 ** 6):
+    """Like a file that a virus scanner holds, or that belongs to somebody else."""
+    monkeypatch.setattr(settings, "_READ_AGAIN_SEC", 0)
+    real, left = settings.Path.read_text, [times]
+
+    def read_text(self, *args, **options):
+        if self == path and left[0]:
+            left[0] -= 1
+            raise PermissionError("in use")
+        return real(self, *args, **options)
+    monkeypatch.setattr(settings.Path, "read_text", read_text)
+
+
+@pytest.mark.parametrize("fault", ["damaged", "unreadable"])
+def test_last_good_settings_are_used(path, monkeypatch, fault):
+    """The emails used to be off after this, and without a window nobody noticed."""
+    good = Settings(smtp_enabled=True, smtp_host="mail.radio.it", smtp_pass="secret")
+    SettingsStore(path).save(good)
+    if fault == "damaged":
+        path.write_text('{"smtp_enabled": tru')
+    else:
+        unreadable(monkeypatch, path)
+    for _ in range(2):
+        store = SettingsStore(path)
+        assert store.load(repair=False) == good and store.usable
+        assert "last good" in store.warnings[0]     # each program finds out by itself
+    monkeypatch.undo()
+    assert not list(path.parent.glob("*.bak"))
+
+
+def test_window_repairs_a_damaged_file(path):
+    good = Settings(smtp_enabled=True, smtp_host="mail.radio.it")
+    SettingsStore(path).save(good)
+    path.write_text("{typing err")
+    store = SettingsStore(path)
+    assert store.load() == good
+    [backup] = path.parent.glob("*.bak")
+    assert backup.read_text() == "{typing err" and backup.name in store.warnings[0]
+    after = SettingsStore(path)
+    assert after.load() == good and after.warnings == []
+
+
+def test_change_by_hand_is_the_last_good_one_too(path):
+    SettingsStore(path).save(Settings(smtp_host="old"))
+    path.write_text(path.read_text().replace('"old"', '"new"'))
+    SettingsStore(path).load(repair=False)
+    path.write_text("")
+    assert SettingsStore(path).load(repair=False).smtp_host == "new"
+
+
+def test_file_in_use_for_a_moment_is_no_problem(path, monkeypatch):
+    path.write_text('{"smtp_host": "h"}')
+    unreadable(monkeypatch, path, times=3)
+    store = SettingsStore(path)
+    assert store.load().smtp_host == "h" and store.warnings == []
+
+
+def test_nothing_usable_is_told_and_left_for_the_user(path):
+    path.write_text("{typing err")
+    store = SettingsStore(path)
+    assert store.load(repair=False) == Settings()
+    assert not store.usable and path.read_text() == "{typing err"
+    path.unlink()
+    store = SettingsStore(path)
+    assert store.load(repair=False) == Settings() and store.usable      # a new installation
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_copy_is_private(path):
+    path.write_text('{"smtp_pass": "x"}')
+    SettingsStore(path).load()
+    assert {stat.S_IMODE(f.stat().st_mode) for f in path.parent.iterdir() if f != path} == {0o600}
+
+
 @pytest.mark.parametrize("name,value", [
     ("silence_threshold_lufs", float("nan")), ("smtp_port", "465"), ("smtp_enabled", "yes"),
     ("alert_confirm_seconds", 1), ("smtp_security", "tls"), ("global_alert_email", None)])

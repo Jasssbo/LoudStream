@@ -156,7 +156,11 @@ def run(data_dir: Path, preset: str | None, for_window: bool) -> int:
     setup_logging(data_dir)
     hold_mutex()
     settings_store = SettingsStore(data_dir / "settings.json")
-    settings = settings_store.load()
+    settings = settings_store.load(repair=False)
+    if not settings_store.usable and not for_window:
+        log.critical("Without settings nobody would get an email. Correct %s, or open LoudStream once",
+                     settings_store.path)
+        return 1
     problems = [] if for_window else settings_store.warnings    # the window reads the same file
     store = open_alert_store(data_dir, problems)
     report, preset_name = read_streams(data_dir, preset, or_default=for_window)

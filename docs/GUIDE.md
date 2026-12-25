@@ -88,7 +88,7 @@ systemctl --user enable --now loudstream
 sudo loginctl enable-linger $USER
 ```
 
-Problems at the start, such as an unusable row of the preset, are sent to the global recipients. Everything else is in `logs/loudstream.log`.
+Problems at the start, such as an unusable row of the preset or a typing error in `settings.json`, are sent to the global recipients. After such an error the last good settings are used; if there are none yet, the program ends with an error. Everything else is in `logs/loudstream.log`.
 
 ## 6. Read a card
 
@@ -115,7 +115,7 @@ A yellow dot means that the problem is not confirmed yet. A red dot means that t
 | A station uses only one channel on purpose | Untick **Also report if one stereo channel is silent for a minute**. This applies to all streams |
 | LoudStream does not come back after a restart | Check the option in part 4 and that Windows logs in by itself |
 
-The log files are in `%LOCALAPPDATA%\LoudStream\logs`: `loudstream.log` for the monitoring, `window.log` for the windows. `usage.csv` there records memory and threads every 10 minutes; it holds only numbers and times. For help, open an [issue](https://github.com/Jasssbo/LoudStream/issues) with the version number and the relevant log lines. Issues are public: remove private addresses first. Never post `settings.json` or your presets.
+The log files are in `%LOCALAPPDATA%\LoudStream\logs`: `loudstream.log` for the monitoring, `window.log` for the windows. `usage.csv` there records memory and threads every 10 minutes; it holds only numbers and times. For help, open an [issue](https://github.com/Jasssbo/LoudStream/issues) with the version number and the relevant log lines. Issues are public: remove private addresses first. Never post `settings.json`, its copy `settings.last-good.json` or your presets.
 
 ## 8. What LoudStream is not
 
