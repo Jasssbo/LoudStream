@@ -1,6 +1,10 @@
+import os
 import random
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -317,3 +321,27 @@ def test_hidden_stream_is_measured_but_not_drawn(clock):
     clock.now += 1
     worker.process(sound)
     assert worker.copy_display(display) and display.waveform.any() and display.spectrum.max() > -80
+
+
+def test_large_blocks_do_not_keep_other_cores_busy():
+    """Streams of 88.2 kHz have blocks for which OpenBLAS starts threads. They wait by turning in circles."""
+    code = """if True:
+        import time
+        from loudstream_core.settings import Settings       # as in every program: before NumPy
+        from loudstream_core.stream_worker import StreamWorker
+        import numpy as np
+        worker = StreamWorker("http://a/1", Settings())
+        worker._reset_dsp(88200)
+        pcm = np.random.default_rng(1).normal(0, 3000, (10240, 2)).astype(np.int16)
+        worker.process(pcm)
+        everything, own, began = time.process_time(), time.thread_time(), time.monotonic()
+        while time.monotonic() - began < 1.5:
+            worker.process(pcm)
+            time.sleep(0.05)
+        others = time.process_time() - everything - (time.thread_time() - own)
+        print(others / (time.monotonic() - began))
+    """
+    env = {k: v for k, v in os.environ.items() if k != "OPENBLAS_NUM_THREADS"}
+    env["PYTHONPATH"] = str(Path(stream_worker.__file__).parents[1])
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
+    assert float(done.stdout) < 0.2, done.stderr

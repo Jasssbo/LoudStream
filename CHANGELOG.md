@@ -32,6 +32,9 @@ What changes for the people who use LoudStream. The newest version is first.
 - A malformed answer from a server, a locked or full disk, or a damaged preset no longer stops the monitoring or the start.
 - A damaged, missing or unreadable settings file no longer turns the emails off: the last good settings are used, and you are told.
 - A receiver or email sender that dies or hangs is replaced.
+- Streams with a high sample rate, such as 88.2 kHz, no longer keep several processor cores busy for nothing.
+- An email that the mail server refuses for every recipient is tried again for up to 24 hours.
+- The log names a stream without a name by its address.
 
 ### Security
 - Logins and tokens in stream addresses are left out of emails, logs and the window. Logs of older versions can still contain them.

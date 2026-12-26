@@ -27,7 +27,7 @@ It shows waveform, spectrum, short-term loudness and stereo correlation for each
 
 ## Alerts
 
-> **LoudStream must stay open to send alerts.** If the PC is off or without a connection, nobody can be told until it returns.
+> **Alerts are sent only while LoudStream is monitoring**: with a window open, or without one if **Go on without a window** is on. If the PC is off or without a connection, nobody can be told until it returns.
 
 ### Unattended PC (Windows installer)
 

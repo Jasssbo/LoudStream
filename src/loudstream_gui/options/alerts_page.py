@@ -15,7 +15,7 @@ class AlertsPage(QWidget):
         layout.setSpacing(8)
         layout.setContentsMargins(0, 0, 0, 0)
 
-        self._alerts_enabled_chk = QCheckBox("Enable alerts (LoudStream must stay open)")
+        self._alerts_enabled_chk = QCheckBox("Enable alerts (only while LoudStream is monitoring)")
         self._alerts_enabled_chk.setChecked(settings.silence_alerts_enabled)
         self._alerts_enabled_chk.setStyleSheet(LABEL_STYLE + " font-weight: bold;")
         layout.addWidget(self._alerts_enabled_chk)

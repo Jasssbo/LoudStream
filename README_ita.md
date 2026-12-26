@@ -27,7 +27,7 @@ Mostra forma d'onda, spettro, loudness short-term e correlazione stereo di ogni 
 
 ## Allarmi
 
-> **LoudStream deve restare aperto per inviare gli allarmi.** Se il PC è spento o senza connessione, nessuno può essere avvisato finché non torna.
+> **Gli allarmi partono solo mentre LoudStream sta monitorando**: con una finestra aperta, oppure senza se **Go on without a window** è attivo. Se il PC è spento o senza connessione, nessuno può essere avvisato finché non torna.
 
 ### PC non presidiato (installer Windows)
 

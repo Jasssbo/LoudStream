@@ -41,7 +41,7 @@ Premi **⚙** per aprire le opzioni.
 1. **Global recipients**: chi riceve gli avvisi di tutti gli stream. Compilalo sempre: i messaggi sul PC di monitoraggio vanno solo a loro.
 2. Compila **SMTP Host**, **Port**, **Security**, **Username** e **Password** con i dati del tuo fornitore di posta. Alcuni, tra cui Gmail, richiedono una "password per le app" al posto di quella normale.
 3. Premi **✉ Send test email** e controlla che l'email **arrivi**, anche nello spam.
-4. Spunta **Send alerts by email** ed **Enable alerts (LoudStream must stay open)**, poi premi **✓ Apply**.
+4. Spunta **Send alerts by email** ed **Enable alerts (only while LoudStream is monitoring)**, poi premi **✓ Apply**.
 
 Ora la finestra principale deve mostrare **✉ Email alerts: ON while LoudStream is open**.
 

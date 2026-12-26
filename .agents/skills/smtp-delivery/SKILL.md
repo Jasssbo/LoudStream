@@ -21,7 +21,7 @@ Two others put mail into the same outbox: `LoudStreamHeadless` reports problems 
 - An error during `QUIT` is not a failure: the message was already accepted.
 
 ## Checks
-- `sendmail()` returns refused recipients instead of raising. 4xx is retried, 5xx is shown to the user.
+- `sendmail()` returns refused recipients instead of raising. 4xx is retried, 5xx is shown to the user. If everyone was refused with 5xx, nobody has the mail: it stays and is retried slowly.
 - `From` needs a real address; logins such as `apikey` do not work as one.
 - Strip line breaks from headers. Never build addresses without `split_recipients`.
 - TLS certificates are always verified. Do not add an option to turn that off.

@@ -595,3 +595,14 @@ def test_stations_that_answer_are_blamed_although_all_are_down(rig):
             w.answered_at = rig.clock.now       # "503 Service Unavailable"
         rig.run(1, up=False)
     assert rig.subjects == ["[LoudStream] 2 streams, 2 with problems: a, b"]     # same recipient, one email
+
+
+def test_log_tells_which_stream_without_a_name_has_a_problem(rig, caplog):
+    rig.monitor.add("http://user:pass@a/1?token=abc")
+    with caplog.at_level("INFO", "loudstream_core.monitor"):
+        rig.run(60)
+        current(rig).dead = "left"
+        rig.run(90).run(60, up=False)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Stream ")]
+    assert len(lines) == 3          # settled, silent channel, down
+    assert all(line.startswith("Stream 'http://a/1?token=***': ") for line in lines)

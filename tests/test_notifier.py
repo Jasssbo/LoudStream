@@ -178,6 +178,33 @@ def test_only_temporarily_refused_recipients_are_retried(store, clock):
     assert send.sent[1][0] == ["b@x.it"]
 
 
+def test_mail_that_nobody_accepted_is_kept_and_retried_slowly(clock, tmp_path):
+    """A final refusal can be the server's own fault, e.g. "relaying denied" while it is set up."""
+    store = AlertStore(tmp_path / "a.db", clock)
+    with mail_server() as (box, cfg):
+        n = Notifier(store, cfg)
+        box.refuse = {"a@x.it": "550 relaying denied", "b@x.it": "550 relaying denied"}
+        report(store, to="a@x.it, b@x.it")
+        clock.now += 3
+        n.process_once()
+        assert store.pending() == 1 and "relaying denied" in n.health.error
+        clock.now += 890
+        assert not n.process_once()     # not quickly: the provider may block the account
+        box.refuse = {}
+        clock.now += 20
+        assert n.process_once()
+        assert box.messages[0][0] == ["a@x.it", "b@x.it"]
+        assert store.pending() == 0 and not n.health.error
+
+
+def test_wrong_address_beside_a_good_one_is_not_retried(store, clock):
+    n = Notifier(store, ON, FakeSend(Delivery({"b@x.it": (550, "unknown")})))
+    report(store, to="a@x.it, b@x.it")
+    clock.now += 3
+    n.process_once()
+    assert store.pending() == 0 and "b@x.it" in n.health.error
+
+
 def test_wrong_password_retries_slowly_but_new_settings_retry_now(store, clock):
     n = Notifier(store, ON, FakeSend(smtplib.SMTPAuthenticationError(535, b"no")))
     report(store)

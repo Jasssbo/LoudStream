@@ -11,6 +11,7 @@ description: Loudness, correlation, waveform and spectrum calculations. Use when
 - Filter state below 1e-15 is set to zero. Without that, digital silence costs about 14x more CPU (subnormal numbers).
 - One NaN sample must not poison the filters.
 - `process()` runs every 100 ms for each of up to 124 streams; waveform and spectrum only for the 16 shown. Use NumPy on whole blocks, no Python loop over samples.
+- `loudstream_core/__init__.py` limits OpenBLAS to one thread, before NumPy is loaded. With blocks of more than 10,000 frames (88.2 kHz) it otherwise keeps every core busy waiting. Measure processor use also with sample rates other than 44.1 kHz.
 - The song title comes from the open connection (`song_title.py`). Never ask the station a second time for it: that counts as a listener, and some stations answer with an advertisement.
 - `standards.json`: each entry needs a published source for its target. A codec specification is not a loudness target.
 

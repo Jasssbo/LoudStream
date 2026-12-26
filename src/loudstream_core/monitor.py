@@ -107,6 +107,11 @@ class _Stream:
         self.may_replace_at = float("-inf")
         self.snapshot = StreamSnapshot(alert.state, alert.problem, 0.0, False, Levels(), "")
 
+    @property
+    def label(self) -> str:
+        """For people: the name, or the address if it has none."""
+        return self.name or hide_secrets(self.url)
+
 
 class Monitor:
     def __init__(self, settings: Settings, store: AlertStore, notifier: Notifier,
@@ -256,7 +261,7 @@ class Monitor:
                 self._check(stream)
             except Exception as exc:
                 if not self._problem:
-                    log.exception("Could not check stream '%s'", stream.name)
+                    log.exception("Could not check stream '%s'", stream.label)
                 problem = f"Alert problem: {exc}"
         try:
             self._check_connection(streams)
@@ -292,7 +297,7 @@ class Monitor:
         stream.replaced += 1
         stream.hangs_since = None
         stream.may_replace_at = now + min(_REPLACE_AFTER_SEC * 2 ** stream.replaced, _REPLACE_SLOWEST_SEC)
-        log.error("The receiver of '%s' %s; starting another", stream.name or hide_secrets(stream.url),
+        log.error("The receiver of '%s' %s; starting another", stream.label,
                   "had stopped" if failure == "stopped" else failure)
         old.stop()
         stream.worker.start()
@@ -357,7 +362,7 @@ class Monitor:
             dead_channel or "", stream.worker.title)
 
         for event in events:
-            log.info("Stream '%s': %s (%s, %s)", stream.name, event.kind.value,
+            log.info("Stream '%s': %s (%s, %s)", stream.label, event.kind.value,
                      event.problem.value if event.problem else "-", format_duration(event.duration_sec))
         kinds = {e.kind: e for e in events}
 
@@ -402,7 +407,7 @@ class Monitor:
         if dead:
             repeat = s.alert_cooldown_mins * 60.0
             if can_mail and (not stream.channel_known or now - stream.channel_mail_at >= repeat):
-                log.warning("Stream '%s': the %s channel is silent", stream.name, dead)
+                log.warning("Stream '%s': the %s channel is silent", stream.label, dead)
                 mail = self._mail(stream, recipients, _CHANNEL_SUBJECT,
                                   _CHANNEL_BODY.replace("{channel}", dead), None, dead_sec)
                 began = now - dead_sec
@@ -432,13 +437,13 @@ class Monitor:
 
     def _mail(self, stream: _Stream, recipients: str, subject: str, body: str,
               problem: Problem | None, lasted: float, at: float | None = None) -> NewMail:
-        address = hide_secrets(stream.url)
-        name = stream.name or address
         reason = problem.value if problem else ""
         if problem is Problem.DISCONNECTED and stream.worker.error:
             reason += f" ({stream.worker.error})"
         values = {
-            "stream_name": name, "stream_url": address, "down_duration": format_duration(lasted),
-            "reason": reason, "time": _timestamp(self._wall() if at is None else at),
+            "stream_name": stream.label, "stream_url": hide_secrets(stream.url),
+            "down_duration": format_duration(lasted), "reason": reason,
+            "time": _timestamp(self._wall() if at is None else at),
         }
-        return NewMail(name, recipients, fill_template(subject, **values), fill_template(body, **values))
+        return NewMail(stream.label, recipients, fill_template(subject, **values),
+                       fill_template(body, **values))

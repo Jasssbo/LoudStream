@@ -170,18 +170,20 @@ def describe_error(exc: Exception) -> str:
     return str(exc) or type(exc).__name__
 
 
+def _step(schedule: tuple[int, ...], attempts: int) -> int:
+    return schedule[min(attempts, len(schedule) - 1)]
+
+
 def retry_delay(exc: Exception, attempts: int) -> int:
     """Quick for a network fault. Slow where repeating cannot help or could do harm."""
-    def step(schedule):
-        return schedule[min(attempts, len(schedule) - 1)]
     code = getattr(exc, "smtp_code", 0)
     if isinstance(exc, (MailConfigError, smtplib.SMTPNotSupportedError)):
         return _AUTH_RETRY_SEC
     if isinstance(exc, smtplib.SMTPAuthenticationError) and code >= 500:
         return _AUTH_RETRY_SEC
     if isinstance(exc, OutcomeUnknownError) or code >= 500:
-        return step(_REJECTED_RETRY_SEC)
-    return step(_RETRY_SEC)
+        return _step(_REJECTED_RETRY_SEC, attempts)
+    return _step(_RETRY_SEC, attempts)
 
 
 def identity_of(mails: list[Mail]) -> str:
@@ -310,8 +312,9 @@ class Notifier:
             self._store.postpone(mails, delay)
         else:
             if result.retry:
-                self._store.postpone(mails, _RETRY_SEC[min(mails[0].attempts, len(_RETRY_SEC) - 1)],
-                                     ", ".join(result.retry))
+                self._store.postpone(mails, _step(_RETRY_SEC, mails[0].attempts), ", ".join(result.retry))
+            elif result.refused.keys() >= set(recipients):      # nobody has it, so it must not get lost
+                self._store.postpone(mails, _step(_REJECTED_RETRY_SEC, mails[0].attempts))
             else:
                 self._store.delivered(mails)
             self._error = f"Refused by the mail server: {result.describe()}" if result.refused else ""
