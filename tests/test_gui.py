@@ -10,7 +10,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from fakes import wait_for  # noqa: E402
+from fakes import encode, send_with_titles, wait_for  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 import LoudStream  # noqa: E402
@@ -359,6 +359,19 @@ def test_overview_shows_every_stream_and_the_details_of_one(app, make_window, st
 
     w._switch_view(False)
     assert len(w._cards) == 16 and not w._overview.isVisible()
+
+
+def test_details_show_the_current_song(app, make_window, serve):
+    audio, song = encode("libmp3lame", "mp3", 3), [b"FIRST"]
+    url = serve(lambda request: send_with_titles(request, audio, lambda: song[0]))
+    w = make_window(overview=True, streams=[PresetStream("Radio", url)])
+    [stream_id] = w._streams
+    assert until(app, lambda: w._overview.tiles[stream_id].color == GREEN)
+    w._overview.tiles[stream_id].click()
+    line = w._overview.card.song_line
+    assert line.isVisible() and until(app, lambda: line.text() == "Song: FIRST")
+    song[0] = b"SECOND"
+    assert until(app, lambda: line.text() == "Song: SECOND")
 
 
 def test_overview_of_all_streams_fits_the_smallest_window(app, make_window):

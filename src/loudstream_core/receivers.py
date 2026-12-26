@@ -44,6 +44,7 @@ class Status:
     error: str = ""
     answered_at: float | None = None
     failure: str = ""
+    title: str | None = None
 
 
 @dataclass
@@ -105,7 +106,8 @@ class _Receivers:
     def report(self) -> Report:
         report = Report()
         for number, w in self.workers.items():
-            report.statuses[number] = Status(w.reading(), w.levels, w.error, w.answered_at, w.failure)
+            report.statuses[number] = Status(w.reading(), w.levels, w.error, w.answered_at, w.failure,
+                                              w.title)
             display = self._sent[number]
             if w.shown and w.copy_display(display):
                 report.displays[number] = display.waveform, display.spectrum, w.sample_rate
@@ -354,6 +356,10 @@ class RemoteWorker:
     @property
     def error(self) -> str:
         return self._status.error
+
+    @property
+    def title(self) -> str | None:
+        return self._status.title
 
     @property
     def answered_at(self) -> float | None:

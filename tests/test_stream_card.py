@@ -68,6 +68,21 @@ def test_colours_follow_the_applied_standard(card):
     assert show(card, State.UP, lufs=-70)[1] == TEXT_DIM
 
 
+@pytest.mark.parametrize("problem, title, expected", [
+    (None, "ARISA - <b>La notte</b>", "Song: ARISA - <b>La notte</b>"),
+    (Problem.SILENCE, "ARISA - La notte", "Song: ARISA - La notte"),
+    (None, "", "Song: the station sends no title"), (None, None, "Song: –"),
+    (Problem.DISCONNECTED, "old", "Song: –"), (Problem.STALLED, "old", "Song: –")])
+def test_song_title(card, problem, title, expected):
+    card._client.shown = StreamSnapshot(State.UP, problem, 5, True, Levels(), "", title=title)
+    card.refresh_display()
+    assert card.song_line.text() == expected
+    assert card.song_line.isHidden()        # only the overview has room for it
+    card._client.shown = None
+    card.refresh_display()
+    assert card.song_line.text() == "Song: –"
+
+
 def test_tooltip_follows_the_applied_settings(card):
     card.apply_settings(Settings(alert_confirm_seconds=45), card._standard)
     show(card, State.DOWN, Problem.SILENCE, 50)

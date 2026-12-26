@@ -20,6 +20,7 @@ from .analyzer import FLOOR_LUFS, AudioAnalyzer
 from .privacy import hide_secrets
 from .retry_policy import USER_AGENT, RetryPolicy
 from .settings import Settings
+from .song_title import read_title
 from .tls import certificate_problem, ffmpeg_options
 
 log = logging.getLogger(__name__)
@@ -30,6 +31,7 @@ SPECTRUM_FLOOR_DB = -80.0
 _FFT_SIZE = 2048
 _SPECTRUM_INTERVAL_SEC = 0.20
 _CHUNK_SEC = 0.1
+_TITLE_EVERY_SEC = 2.0
 
 _STABLE_CONNECTION_SEC = 10.0
 _FALLBACK_WAIT_SEC = 30.0
@@ -115,6 +117,7 @@ class StreamWorker:
         self._failed_at: float | None = None
         self._levels = Levels()
         self._error = ""
+        self._title: str | None = None
         self._version = 0
         self._shown_wave = np.zeros((2, WAVEFORM_HISTORY), np.float32)
         self._shown_spec = np.full((2, SPECTRUM_BINS), SPECTRUM_FLOOR_DB, np.float32)
@@ -177,6 +180,12 @@ class StreamWorker:
         with self._lock:
             return self._error
 
+    @property
+    def title(self) -> str | None:
+        """The current song. Empty if the station sends none, None while it is not known."""
+        with self._lock:
+            return self._title
+
     def copy_display(self, into: DisplayData) -> bool:
         """Copy waveform and spectrum if they changed since the last call."""
         with self._lock:
@@ -201,7 +210,9 @@ class StreamWorker:
                 self._receive()
                 message = "The server ended the stream"
             except Exception as exc:
-                error, message = exc, hide_secrets(str(exc)) or type(exc).__name__
+                # While a title is read, PyAV may add what FFmpeg logged about another stream
+                text = str(exc).partition("; last error log:")[0]
+                error, message = exc, hide_secrets(text) or type(exc).__name__
                 self._expect(_OPEN_TIMEOUT_SEC)     # the server may be asked about its certificate
                 if self._live_since is not None:
                     asked_about = ""
@@ -217,6 +228,7 @@ class StreamWorker:
                 self.answered_at = now
             with self._lock:
                 self._connected = False
+                self._title = None
                 self._error = message
                 self._failed_at = now
                 last_audio = self._last_audio
@@ -260,10 +272,12 @@ class StreamWorker:
             parts: list[np.ndarray] = []
             frames = 0
             damaged_since: float | None = None
+            self._title_due = -math.inf
             for packet in self._packets(container, source):
                 if self._stop.is_set():
                     return
                 self._expect(_READ_TIMEOUT_SEC)
+                self._update_title(container)
                 try:
                     decoded = [out for frame in packet.decode() for out in resampler.resample(frame)]
                 except av.FFmpegError as exc:
@@ -292,6 +306,22 @@ class StreamWorker:
             yield from container.demux(source)
         except av.ExitError as exc:
             raise TimeoutError("Connected, but no audio arrived in time") from exc
+
+    def _update_title(self, container) -> None:
+        """Only while the stream is shown. Otherwise an old title would look like the current one."""
+        if not self.shown:
+            title, self._title_due = None, -math.inf
+        elif (now := self._clock()) < self._title_due:
+            return
+        else:
+            self._title_due = now + _TITLE_EVERY_SEC
+            try:
+                title = read_title(container)
+            except Exception as exc:        # must never end the connection
+                log.debug("Could not read the song title: %s", type(exc).__name__)
+                title = None
+        with self._lock:
+            self._title = title
 
     # ── measurement ──────────────────────────────────────────────────────────
     def _reset_dsp(self, rate: int) -> None:

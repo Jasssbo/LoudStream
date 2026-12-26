@@ -22,6 +22,7 @@ SETTINGS = Settings(smtp_enabled=True, smtp_host="h", smtp_from="m@radio.it",
 
 class FakeWorker:
     levels = Levels()
+    title = None
 
     def __init__(self, url, settings):
         self.url, self.settings, self.error = url, settings, ""

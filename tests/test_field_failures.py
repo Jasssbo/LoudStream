@@ -7,7 +7,7 @@ import asyncio
 import time
 
 import pytest
-from fakes import encode, wait_for
+from fakes import encode, send_with_titles, wait_for
 
 from loudstream_core import notifier
 from loudstream_core.alerts import AlertPolicy, EventKind, Problem, StreamAlertState
@@ -257,20 +257,10 @@ def test_strange_answer_to_the_retry_question_does_not_end_monitoring(serve, ans
 def test_text_in_an_old_encoding_does_not_refuse_the_stream(serve, song, station_name):
     """An accent in Latin-1 made the station look down for as long as the song lasted."""
     audio, asked = encode("libmp3lame", "mp3", 3), []
-    title = b"StreamTitle='" + song + b"';"
-    title += bytes(-len(title) % 16)
 
     def answer(request):
         asked.append(request.headers["Icy-MetaData"])
-        request.send_response(200)
-        request.send_header("Content-Type", "audio/mpeg")
-        request.send_header("icy-metaint", "4000")
-        request.send_header("icy-name", station_name)
-        request.end_headers()
-        for i in range(200):
-            at = i * 4000 % (len(audio) - 4000)
-            request.wfile.write(audio[at:at + 4000] + bytes([len(title) // 16]) + title)
-            time.sleep(0.05)
+        send_with_titles(request, audio, lambda: song, station_name)
 
     worker = StreamWorker(serve(answer), Settings())
     worker.start()

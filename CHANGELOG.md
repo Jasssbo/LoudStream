@@ -14,7 +14,7 @@ What changes for the people who use LoudStream. The newest version is first.
 
 ### New
 - Up to 124 streams instead of 16. **Meters** shows 16 on a page, and the page buttons warn about the others.
-- **Overview**: all streams on one screen, each with its name, level and a small fader. A stream with a problem turns yellow or red. A click shows the details.
+- **Overview**: all streams on one screen, each with its name, level and a small fader. A stream with a problem turns yellow or red. A click shows the details, with the title of the song that the station sends.
 - Monitoring is now a program of its own, `LoudStreamHeadless`. You can open several windows on the same streams, and a window that is closed or crashes does not interrupt it.
 - **Go on without a window**: monitoring goes on after the last window is closed, or on a PC without a screen.
 - Streams are received in separate processes. A crash while decoding one no longer ends LoudStream.

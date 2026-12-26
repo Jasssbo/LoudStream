@@ -28,7 +28,7 @@ Radio Due,https://stream.example.com/due.aac,
 
 Vanno bene anche i file salvati da Excel con `;`. LoudStream segnala ogni riga che non può usare.
 
-**Vederli tutti:** premi **▦ Overview**. Ogni stream è un riquadro con il suo nome, il loudness short-term in LUFS e un piccolo fader da -60 a -6. Un riquadro scuro con il fader verde è in onda, rosso con `⚠` è fermo o instabile, giallo con `?` ha un problema non ancora confermato o un canale muto, grigio non è monitorato in questo momento. Clicca un riquadro per vedere forma d'onda e motivo.
+**Vederli tutti:** premi **▦ Overview**. Ogni stream è un riquadro con il suo nome, il loudness short-term in LUFS e un piccolo fader da -60 a -6. Un riquadro scuro con il fader verde è in onda, rosso con `⚠` è fermo o instabile, giallo con `?` ha un problema non ancora confermato o un canale muto, grigio non è monitorato in questo momento. Clicca un riquadro per vedere forma d'onda, motivo e titolo della canzone. Il titolo è quello che la radio invia insieme all'audio, e segue ogni nuova canzone entro pochi secondi.
 
 **Vedere i dettagli:** premi **▤ Meters**. Mostra 16 stream alla volta; scegli gli altri con i pulsanti di pagina, o con Pag su e Pag giù. Un pulsante rosso con `⚠ 2` indica che due stream di quella pagina sono fermi o instabili.
 

@@ -280,6 +280,16 @@ class StreamCard(QFrame):
         meter_row.addWidget(self._corr_label)
         root.addLayout(meter_row)
 
+        # ── Song title, only in the details of the overview ──────────────────
+        # A text field never reads the title as HTML, and it can be selected and copied
+        self.song_line = QLineEdit()
+        self.song_line.setReadOnly(True)
+        self.song_line.setToolTip("The song title that the station sends beside the audio")
+        self.song_line.setStyleSheet(
+            f"background: transparent; border: none; color: {TEXT}; font-size: 12px;")
+        self.song_line.hide()
+        root.addWidget(self.song_line)
+
     @staticmethod
     def _name_style(color: str) -> str:
         return f"""
@@ -430,6 +440,12 @@ class StreamCard(QFrame):
             label.setStyleSheet(
                 f"color: {color}; font-size: 10px; font-family: 'Courier New'; font-weight: bold;")
 
+    def _show_song(self, title: str | None):
+        text = f"Song: {'–' if title is None else title or 'the station sends no title'}"
+        if text != self.song_line.text():       # keeps a selection while nothing changes
+            self.song_line.setText(text)
+            self.song_line.setCursorPosition(0)
+
     def _clear_curves(self):
         for curve in (self._curve_l, self._curve_r, self._spectrum_curve_l, self._spectrum_curve_r):
             curve.setData([], [], skipFiniteCheck=True)
@@ -442,6 +458,7 @@ class StreamCard(QFrame):
         self._set_label(self._lufs_label, "NO DATA", TEXT_DIM)
         self._set_label(self._corr_label, "Φ ——", TEXT_DIM)
         self._lufs_bar.setValue(0)
+        self._show_song(None)
         if self._curves_shown:
             self._curves_shown = False
             self._clear_curves()
@@ -454,6 +471,7 @@ class StreamCard(QFrame):
         self._state, self._problem, self._dead_channel = snap.state, snap.problem, snap.dead_channel
         self._update_border()
         no_signal = snap.problem in (Problem.DISCONNECTED, Problem.STALLED)
+        self._show_song(None if no_signal else snap.title)
         self._set_error(snap.problem is Problem.DISCONNECTED and bool(snap.error), snap.error)
 
         if snap.problem is None:

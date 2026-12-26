@@ -169,6 +169,21 @@ def encode(codec, container, loud, quiet=0.0, start=0):
     return buffer.getvalue()
 
 
+def send_with_titles(request, audio, title, station_name="Radio"):
+    """Answer like an Icecast server. ``title()`` gives the bytes of the current song title."""
+    request.send_response(200)
+    request.send_header("Content-Type", "audio/mpeg")
+    request.send_header("icy-metaint", "4000")
+    request.send_header("icy-name", station_name)
+    request.end_headers()
+    for i in range(400):
+        text = b"StreamTitle='" + title() + b"';"
+        text += bytes(-len(text) % 16)
+        at = i * 4000 % (len(audio) - 4000)
+        request.wfile.write(audio[at:at + 4000] + bytes([len(text) // 16]) + text)
+        time.sleep(0.05 if i < 100 else 0.2)
+
+
 @pytest.fixture
 def serve():
     """Start an HTTP(S) server from a function that answers one GET request."""

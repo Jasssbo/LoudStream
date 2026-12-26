@@ -167,6 +167,7 @@ class Overview(QWidget):
         if stream_id is not None:
             self.card = self._make_card(stream_id)
             self.card.setFixedHeight(_DETAIL_HEIGHT)
+            self.card.song_line.show()
             # Here it looks like closing the details, so it must not end the monitoring of a stream
             self.card.remove_btn.setToolTip("Close the details")
             self.card.remove_requested.connect(lambda _: self.choose(None))

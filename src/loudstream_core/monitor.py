@@ -69,6 +69,7 @@ class StreamSnapshot:
     levels: Levels
     error: str
     dead_channel: str = ""      # "left" or "right" once it is confirmed
+    title: str | None = None    # of the song; empty if the station sends none, None while it is not known
 
 
 def format_duration(seconds: float) -> str:
@@ -353,7 +354,7 @@ class Monitor:
         stream.snapshot = StreamSnapshot(
             alert.state, alert.problem if down_for else None, down_for,
             reading.last_audio is not None, stream.worker.levels, stream.worker.error,
-            dead_channel or "")
+            dead_channel or "", stream.worker.title)
 
         for event in events:
             log.info("Stream '%s': %s (%s, %s)", stream.name, event.kind.value,
