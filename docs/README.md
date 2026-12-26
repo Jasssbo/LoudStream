@@ -1,6 +1,7 @@
 # Documents
 
 - [Quick guide](GUIDE.md), also [in Italian](GUIDE_ita.md)
+- [Manual checks before a release](RELEASE.md), for maintainers
 
 ## References
 

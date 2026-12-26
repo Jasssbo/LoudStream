@@ -3,8 +3,7 @@
 #define MyAppPublisher "Andrea Mazzurana"
 #define MyAppExeName "LoudStream.exe"
 
-; {#SourcePath} è automatico — Inno Setup lo risolve da solo
-; Rileva automaticamente se 'dist\LoudStream' si trova in 'Windows\dist' oppure nella root del repository '..\dist'
+; PyInstaller writes to Windows\dist, or to dist in the main folder if it was started there
 #if DirExists(SourcePath + "dist\LoudStream")
   #define SourceApp SourcePath + "dist\LoudStream"
 #elif DirExists(SourcePath + "..\dist\LoudStream")
@@ -27,7 +26,6 @@ AppPublisherURL=https://github.com/Jasssbo
 AppSupportURL=https://github.com/Jasssbo/LoudStream/issues
 AppUpdatesURL=https://github.com/Jasssbo/LoudStream/releases
 
-; L'utente sceglie dove installare durante il wizard
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 UninstallDisplayName={#MyAppName}
@@ -38,12 +36,10 @@ ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 MinVersion=10.0
 
-; Output nella cartella Output\ accanto al .iss — relativo e automatico
 OutputDir={#SourcePath}Output
 OutputBaseFilename=LoudStream_installer
 SetupIconFile={#SourceIcons}\LoudStream.ico
 
-; License agreement - user must accept before installing
 LicenseFile={#SourcePath}..\LICENSE
 
 Compression=lzma
@@ -83,13 +79,15 @@ Source: "{#SourcePath}..\src\customization\presets\Default.csv"; DestDir: "{app}
 [InstallDelete]
 ; Installed by version 1.1, no longer used
 Type: files; Name: "{app}\ffmpeg.exe"
+; Version 1.1 gave it this name in every language
+Type: files; Name: "{group}\Disinstalla {#MyAppName}.lnk"
 
 [Dirs]
 Name: "{app}\customization"
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: startmenuicon
-Name: "{group}\Disinstalla {#MyAppName}"; Filename: "{uninstallexe}"; Tasks: startmenuicon
+Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"; Tasks: startmenuicon
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
@@ -101,6 +99,7 @@ Filename: "powershell.exe"; Parameters: "-NoProfile -Command ""{#RemoveTask}""";
 Filename: "taskkill"; Parameters: "/F /IM LoudStreamWatchdog.exe"; Flags: runhidden; RunOnceId: "KillWatchdog"
 Filename: "taskkill"; Parameters: "/F /IM LoudStreamHeadless.exe"; Flags: runhidden; RunOnceId: "KillHeadless"
 Filename: "taskkill"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden nowait; RunOnceId: "KillApp"
+
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\logs"
 

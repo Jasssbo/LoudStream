@@ -1,5 +1,4 @@
-"""
-LoudStream v1.2 - desktop front end
+"""LoudStream v1.2 - desktop front end
 Copyright (C) 2026 Andrea Mazzurana
 
 This program is free software: you can redistribute it and/or modify
@@ -35,9 +34,36 @@ import sys
 import time
 from pathlib import Path
 
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QIcon, QPalette
+from PyQt6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
 from loudstream_core import __version__, autostart, launch, usage
 from loudstream_core.client import ServiceClient
-from loudstream_core.presets import MAX_STREAMS, PresetStream, find_preset, is_valid_stream_url, load_preset, save_preset
+from loudstream_core.presets import (
+    MAX_STREAMS,
+    PresetStream,
+    find_preset,
+    is_valid_stream_url,
+    load_preset,
+    save_preset,
+)
 from loudstream_core.settings import Settings, SettingsStore, migrate_v11, user_data_dir
 from loudstream_core.standards import MeteringStandard, load_standards, pick_standard
 from loudstream_core.startup import hold_mutex, setup_logging
@@ -48,15 +74,21 @@ from loudstream_gui.page_bar import PAGE_SIZE, PageBar, severity
 from loudstream_gui.platform_windows import IS_WINDOWS, NOTIFY_FOR_THIS_SESSION, SessionNotificationFilter
 from loudstream_gui.runtime import BACKGROUND, BASE_DIR, bundled, collect_garbage_here, find_binary
 from loudstream_gui.stream_card import StreamCard
-from loudstream_gui.theme import ACCENT, ACCENT2, BG_CARD, BG_CARD2, BG_DARK, GRAY, GRAY2, GREEN, RED, TEXT, TEXT_DIM
+from loudstream_gui.theme import (
+    ACCENT,
+    ACCENT2,
+    BG_CARD,
+    BG_CARD2,
+    BG_DARK,
+    GRAY,
+    GRAY2,
+    GREEN,
+    RED,
+    TEXT,
+    TEXT_DIM,
+)
 
 log = logging.getLogger("loudstream")
-
-from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QGridLayout, QVBoxLayout,
-    QHBoxLayout, QPushButton, QLabel, QFrame, QScrollArea, QInputDialog,
-    QMessageBox, QTextEdit, QComboBox, QFileDialog)
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QPalette, QIcon
 
 
 # ── Main window ───────────────────────────────────────────────────────
@@ -115,11 +147,9 @@ class MainWindow(QMainWindow):
         self._wts_registered = False
         if IS_WINDOWS:
             try:
-                # Install the native event filter
                 self._session_filter = SessionNotificationFilter(self._on_session_unlock)
                 QApplication.instance().installNativeEventFilter(self._session_filter)
-                
-                # Register the window for WM_WTSSESSION_CHANGE
+
                 hwnd = int(self.winId())
                 wtsapi32 = ctypes.windll.wtsapi32
                 if wtsapi32.WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION):
@@ -189,35 +219,29 @@ class MainWindow(QMainWindow):
         left_col.setSpacing(1)
 
         title = QLabel(f"LoudStream v{__version__.rpartition('.')[0]}")
-        title.setStyleSheet(f"color: {ACCENT}; font-size: 16px; font-family: 'Courier New'; font-weight: bold; letter-spacing: 2px;")
+        title.setStyleSheet(f"color: {ACCENT}; font-size: 16px; font-family: 'Courier New'; "
+                            "font-weight: bold; letter-spacing: 2px;")
 
-        # Author attribution
         author_label = QLabel("Made by: Andrea Mazzurana")
-        author_label.setStyleSheet(f"color: {TEXT_DIM}; font-size: 14px; font-family: 'Courier New'; font-style: italic;")
+        author_label.setStyleSheet(
+            f"color: {TEXT_DIM}; font-size: 14px; font-family: 'Courier New'; font-style: italic;")
 
-        # Metering standard indicator
-        self._metering_std_label = QLabel(f"📊 {self._standard.name}")
-        std = self._standard
-        self._metering_std_label.setToolTip(
-            f"Active Metering Standard: {std.name}\n"
-            f"Target LUFS: {std.lufs_target:+.0f} (±{std.lufs_tolerance:.0f} dB)\n"
-            f"Phase warning: < {std.corr_warning:.1f}\n\n"
-            "Change in ⚙ Options"
-        )
-        self._metering_std_label.setStyleSheet(f"color: {ACCENT}; font-size: 14px; font-family: 'Courier New';")
+        self._metering_std_label = QLabel()
+        self._show_standard()
+        self._metering_std_label.setStyleSheet(
+            f"color: {ACCENT}; font-size: 14px; font-family: 'Courier New';")
 
         left_col.addWidget(title)
         left_col.addWidget(author_label)
         left_col.addWidget(self._metering_std_label)
 
-        # Multi-URL text area
         self._url_input = QTextEdit()
         self._url_input.setPlaceholderText(
             "Paste one or more URLs…"
             "\n(one per line, or separated by space/comma)"
         )
         self._url_input.setMinimumWidth(350)
-        self._url_input.setFixedHeight(54)  # Compact height
+        self._url_input.setFixedHeight(54)
         self._url_input.setStyleSheet(f"""
             QTextEdit {{
                 background: {BG_CARD2};
@@ -231,27 +255,26 @@ class MainWindow(QMainWindow):
             QTextEdit:focus {{ border-color: {ACCENT}; }}
         """)
 
-        # Add button + counter
         add_col = QVBoxLayout()
         add_col.setSpacing(2)
 
         self._add_btn = QPushButton("+ Add Stream")
-        self._add_btn.setFixedHeight(36)  # Compact button
+        self._add_btn.setFixedHeight(36)
         self._add_btn.setFixedWidth(180)
         self._add_btn.clicked.connect(self._add_streams)
 
         self._count_label = QLabel(f"0 / {self.MAX_STREAMS}")
         self._count_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._count_label.setStyleSheet(f"color: {TEXT_DIM}; font-size: 15px; font-family: 'Courier New'; font-weight: bold;")
-        
+        self._count_label.setStyleSheet(
+            f"color: {TEXT_DIM}; font-size: 15px; font-family: 'Courier New'; font-weight: bold;")
+
         add_col.addWidget(self._add_btn)
         add_col.addWidget(self._count_label)
 
-        # Options button
         options_btn = QPushButton("⚙")
-        options_btn.setFixedHeight(54)  # Match URL input
+        options_btn.setFixedHeight(54)
         options_btn.setFixedWidth(70)
-        options_btn.setToolTip("Configure ffmpeg decoding and UI parameters, choose audio level Standards.")
+        options_btn.setToolTip("Configure stream probing, display, metering standard, alerts and email.")
         options_btn.setStyleSheet(f"""
             QPushButton {{
                 background: {BG_CARD2};
@@ -270,8 +293,8 @@ class MainWindow(QMainWindow):
         """)
         options_btn.clicked.connect(self._show_options)
 
-        quit_btn = QPushButton("Exit") #⏻
-        quit_btn.setFixedHeight(54)  # Match URL input
+        quit_btn = QPushButton("Exit")
+        quit_btn.setFixedHeight(54)
         quit_btn.setFixedWidth(80)
         quit_btn.setToolTip("Close this window")
         quit_btn.setStyleSheet(f"""
@@ -299,7 +322,6 @@ class MainWindow(QMainWindow):
         top.addWidget(quit_btn)
         main_layout.addLayout(top)
 
-        # ── Separator ──
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
         sep.setStyleSheet(f"color: {GRAY};")
@@ -403,7 +425,6 @@ class MainWindow(QMainWindow):
         meters_layout.setSpacing(10)
         main_layout.addWidget(self._meters, 1)
 
-        # ── Pages ──
         self._pages = PageBar()
         self._pages.page_changed.connect(self._on_page_changed)
         meters_layout.addWidget(self._pages)
@@ -415,16 +436,12 @@ class MainWindow(QMainWindow):
 
         self._grid_container = QWidget()
         self._grid = QGridLayout(self._grid_container)
-        self._grid.setSpacing(4)  # Minimal grid spacing
+        self._grid.setSpacing(4)
         self._scroll.setWidget(self._grid_container)
 
         meters_layout.addWidget(self._scroll, 1)
 
-        # ── Initial hint ──
-        self._hint = QLabel(
-            "No active streams.\n"
-            "Paste URLs above or load a CSV preset."
-        )
+        self._hint = QLabel()       # the text depends on the connection, see _follow_service
         self._hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._hint.setStyleSheet(f"color: {TEXT_DIM}; font-size: 16px; line-height: 1.8;")
         self._grid.addWidget(self._hint, 0, 0, 1, 4)
@@ -549,8 +566,9 @@ class MainWindow(QMainWindow):
         return [*self._cards.values(), *([self._overview.card] if self._overview.card else [])]
 
     def _make_card(self, stream_id: int) -> StreamCard:
-        card = StreamCard(self._client, stream_id, self._streams[stream_id], list(self._streams).index(stream_id),
-                          self._settings, self._standard)
+        index = list(self._streams).index(stream_id)
+        card = StreamCard(self._client, stream_id, self._streams[stream_id], index, self._settings,
+                          self._standard)
         card.listen_requested.connect(self._on_listen_requested)
         return card
 
@@ -600,7 +618,6 @@ class MainWindow(QMainWindow):
         path = self._selected_preset_path()
         if not path:
             return
-        # Ask before replacing active streams
         if self._streams:
             reply = QMessageBox.question(
                 self, "Confirm",
@@ -610,7 +627,6 @@ class MainWindow(QMainWindow):
             if reply == QMessageBox.StandardButton.Yes:
                 self._load_preset_file(path, replace=True)
         else:
-            # Nothing to replace, load directly
             self._load_preset_file(path, replace=False)
 
     def _preset_save(self):
@@ -673,7 +689,6 @@ class MainWindow(QMainWindow):
         if not raw:
             return
 
-        # Split on newline, comma or space and validate
         candidates = re.split(r"[\n,\s]+", raw)
         urls = [u.strip() for u in candidates if is_valid_stream_url(u)]
 
@@ -698,7 +713,6 @@ class MainWindow(QMainWindow):
             self._url_input.clear()
             self._client.add([PresetStream("", url) for url in accepted])
 
-        # Short feedback
         msgs = []
         if added:
             msgs.append(f"✓ {added} streams added.")
@@ -710,7 +724,9 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Result", "\n".join(msgs))
 
     def _on_listen_requested(self, card: StreamCard):
-        if card is self._active_card: self._stop_listening(); return
+        if card is self._active_card:
+            self._stop_listening()
+            return
         self._stop_listening()
         self._active_card = card
         self._active_player = AudioPlayer(card.url, self._settings.probesize, self._settings.analyzeduration)
@@ -721,20 +737,23 @@ class MainWindow(QMainWindow):
     def _stop_listening(self):
         card, player = self._active_card, self._active_player
         self._active_card = self._active_player = None
-        if card: card.set_listening(False)
+        if card:
+            card.set_listening(False)
         if player:
-            try: player.stopped.disconnect()
-            except RuntimeError: pass
+            try:
+                player.stopped.disconnect()
+            except RuntimeError:
+                pass
             player.stop()
 
     def _on_player_stopped(self):
-        if self._active_card: self._active_card.set_listening(False)
+        if self._active_card:
+            self._active_card.set_listening(False)
         self._active_card = self._active_player = None
 
     @staticmethod
     def _compute_row_sizes(n: int) -> list[int]:
         """Compute balanced row sizes (3 or 4 items per row) for n streams."""
-        # Predefined layouts for optimal visual balance
         layouts = {
             1: [1],
             2: [2],
@@ -745,11 +764,11 @@ class MainWindow(QMainWindow):
             7: [4, 3],
             8: [4, 4],
             9: [3, 3, 3],
-            10: [3, 4, 3],      # Balanced 3-4-3
+            10: [3, 4, 3],
             11: [4, 4, 3],
             12: [4, 4, 4],
             13: [4, 3, 3, 3],
-            14: [3, 4, 3, 4],   # Alternating 3-4-3-4
+            14: [3, 4, 3, 4],
             15: [4, 4, 4, 3],
             16: [4, 4, 4, 4],
         }
@@ -758,7 +777,8 @@ class MainWindow(QMainWindow):
     def _relayout(self):
         while self._grid.count():
             item = self._grid.takeAt(0)
-            if item and item.widget(): item.widget().setParent(None)
+            if item and item.widget():
+                item.widget().setParent(None)
         self._pages.set_count(len(self._streams))
         for card in self._cards.values():
             card.hide()
@@ -771,23 +791,22 @@ class MainWindow(QMainWindow):
         cards = [self._cards[i] for i in self._visible_ids()]
         n = len(cards)
         if n == 0:
-            self._grid.addWidget(self._hint, 0, 0, 1, 12); self._hint.show(); return
+            self._grid.addWidget(self._hint, 0, 0, 1, 12)
+            self._hint.show()
+            return
         self._hint.hide()
-        
-        # Compute balanced row sizes
+
         row_sizes = self._compute_row_sizes(n)
-        
-        # Use 12-column grid (LCM of 1,2,3,4) for flexible spanning
-        # Cards in smaller rows span more columns to fill the same width
+
+        # 12 columns can be shared by 1, 2, 3 or 4 cards, so every row is filled
         GRID_COLS = 12
-        
-        # Reset column stretches
-        for c in range(GRID_COLS): self._grid.setColumnStretch(c, 1)
-        
-        # Place cards with column spanning based on row size
+
+        for c in range(GRID_COLS):
+            self._grid.setColumnStretch(c, 1)
+
         card_idx = 0
         for row_idx, row_size in enumerate(row_sizes):
-            col_span = GRID_COLS // row_size  # 12/4=3, 12/3=4, 12/2=6, 12/1=12
+            col_span = GRID_COLS // row_size
             for item_idx in range(row_size):
                 if card_idx < n:
                     card = cards[card_idx]
@@ -882,7 +901,10 @@ class MainWindow(QMainWindow):
             waiting = f" ({health.pending} waiting, retried automatically)" if health.pending else ""
             text, color = f"⚠ ALERT EMAILS ARE FAILING: {health.error}{waiting}", RED
         elif self._settings.smtp_enabled and self._settings.silence_alerts_enabled:
-            text, color = "✉ Email alerts: ON while LoudStream is open", TEXT_DIM
+            text = ("✉ Email alerts: ON (continues without a window)"
+                    if self._settings.without_window
+                    else "✉ Email alerts: ON while LoudStream is open")
+            color = TEXT_DIM
         else:
             text, color = "✉ Email alerts: OFF", TEXT_DIM
         if self._mail_status.text() != text:
@@ -894,7 +916,7 @@ class MainWindow(QMainWindow):
         dialog = OptionsDialog(self._settings, self._settings_store, self._standards, self)
         dialog.config_changed.connect(self._on_config_changed)
         dialog.exec()
-    
+
     def _on_config_changed(self, settings: Settings):
         """The options of this window were applied. The service tells the other windows."""
         if settings.keep_running != self._settings.keep_running and autostart.is_supported():
@@ -910,7 +932,7 @@ class MainWindow(QMainWindow):
             f"Analyze: {self._settings.analyzeduration // 1000} ms\n"
             f"Refresh: {self._settings.refresh_ms} ms ({self._settings.fps:.0f} FPS)  |  "
             f"Smooth: {self._settings.waveform_smooth}×\n\n"
-            f"Standard Metering: {metering_std.name}\n"
+            f"Metering Standard: {metering_std.name}\n"
             f"Target LUFS: {metering_std.lufs_target:+.0f}  |  "
             f"Φ warning: < {metering_std.corr_warning:.1f}\n\n"
             f"Problems are reported after {self._settings.alert_confirm_seconds} s."
@@ -923,19 +945,21 @@ class MainWindow(QMainWindow):
         metering_std = self._standard
         for card in self._all_cards():
             card.apply_settings(settings, metering_std)
+        self._show_standard()
 
-        # Update the metering standard label in the UI
-        self._metering_std_label.setText(f"📊 {metering_std.name}")
+    def _show_standard(self):
+        std = self._standard
+        self._metering_std_label.setText(f"📊 {std.name}")
         self._metering_std_label.setToolTip(
-            f"Active Metering Standard: {metering_std.name}\n"
-            f"Target LUFS: {metering_std.lufs_target:+.0f} (±{metering_std.lufs_tolerance:.0f} dB)\n"
-            f"Phase warning: < {metering_std.corr_warning:.1f}\n"
+            f"Active Metering Standard: {std.name}\n"
+            f"Target LUFS: {std.lufs_target:+.0f} (±{std.lufs_tolerance:.0f} dB)\n"
+            f"Phase warning: < {std.corr_warning:.1f}\n\n"
             "Change in ⚙ Options"
         )
 
     def _on_session_unlock(self):
         QTimer.singleShot(200, self._force_refresh_waveforms)
-    
+
     def _force_refresh_waveforms(self):
         for card in self._all_cards():
             card._plot.repaint()
@@ -976,13 +1000,13 @@ class MainWindow(QMainWindow):
                 ctypes.windll.wtsapi32.WTSUnRegisterSessionNotification(hwnd)
             except Exception:
                 pass
-        
+
         if self._session_filter:
             try:
                 QApplication.instance().removeNativeEventFilter(self._session_filter)
             except Exception:
                 pass
-        
+
         self._timer.stop()
         self._usage_timer.stop()
         self._stop_listening()
@@ -998,7 +1022,8 @@ def main():
     parser.add_argument(
         "-p", "--preset",
         dest="preset",
-        help="Name of the preset (saved in LoudStream, with or without .csv extension) or path to a CSV file to load on startup"
+        help="Name of the preset (saved in LoudStream, with or without .csv extension) "
+             "or path to a CSV file to load on startup"
     )
     parser.add_argument(
         "preset_pos",
@@ -1007,7 +1032,7 @@ def main():
         help="Name of the preset or path to a CSV file (positional fallback)"
     )
     parser.add_argument("--overview", action="store_true", help="Show all streams at a glance")
-    args, unknown = parser.parse_known_args()
+    args, _ = parser.parse_known_args()
     preset_arg = args.preset or args.preset_pos
 
     data_dir = user_data_dir()
@@ -1031,17 +1056,8 @@ def main():
     app.setApplicationName("LoudStream")
     collect_garbage_here(app)
 
-    for icon_candidate in (
-        BASE_DIR / "icons" / "LoudStream.ico",
-        BASE_DIR / "_internal" / "icons" / "LoudStream.ico",
-        BASE_DIR / "LoudStream.ico",
-        BASE_DIR.parent / "LoudStream.ico",
-    ):
-        if icon_candidate.is_file():
-            app.setWindowIcon(QIcon(str(icon_candidate)))
-            break
+    app.setWindowIcon(QIcon(str(bundled("icons", "LoudStream.ico"))))
 
-    # Global dark palette
     palette = QPalette()
     palette.setColor(QPalette.ColorRole.Window, QColor(BG_DARK))
     palette.setColor(QPalette.ColorRole.WindowText, QColor(TEXT))
@@ -1055,7 +1071,8 @@ def main():
     client = ServiceClient(data_dir, lambda again: launch.start(
         launch.service_for_window(data_dir, preset_arg, again or resume)))
     client.open()
-    win = MainWindow(client, settings, settings_store, data_dir, preset_name=preset_arg, overview=args.overview)
+    win = MainWindow(client, settings, settings_store, data_dir, preset_name=preset_arg,
+                     overview=args.overview)
     win.show()
     sys.exit(app.exec())
 

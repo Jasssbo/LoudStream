@@ -41,7 +41,7 @@ def add_slider_row(parent_layout: QBoxLayout, label: str, min_v: int, max_v: int
 
     lbl = QLabel(label)
     lbl.setFixedWidth(180)
-    lbl.setStyleSheet(f"color: {TEXT}; font-size: 14px; font-family: 'Courier New';")
+    lbl.setStyleSheet(LABEL_STYLE)
     lbl.setToolTip(tip)
 
     slider = QSlider(Qt.Orientation.Horizontal)
@@ -51,7 +51,6 @@ def add_slider_row(parent_layout: QBoxLayout, label: str, min_v: int, max_v: int
     slider.setFixedWidth(220)
     slider.setStyleSheet(SLIDER_STYLE)
 
-    # Editable spinbox synchronised with the slider
     spinbox = QSpinBox()
     spinbox.setRange(min_v, max_v)
     spinbox.setValue(value)
@@ -71,13 +70,11 @@ def add_slider_row(parent_layout: QBoxLayout, label: str, min_v: int, max_v: int
     """)
     spinbox.setToolTip(tip)
 
-    # Extra information (unit, ms, FPS, ...)
     info_lbl = QLabel(unit)
     info_lbl.setFixedWidth(100)
     info_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
     info_lbl.setStyleSheet(f"color: {TEXT_DIM}; font-family: 'Courier New'; font-size: 13px;")
 
-    # Two-way synchronisation slider ↔ spinbox
     slider.valueChanged.connect(spinbox.setValue)
     spinbox.valueChanged.connect(slider.setValue)
 
@@ -87,7 +84,6 @@ def add_slider_row(parent_layout: QBoxLayout, label: str, min_v: int, max_v: int
     row.addWidget(info_lbl)
     parent_layout.addLayout(row)
     return slider, spinbox, info_lbl
-
 
 
 def add_number_row(parent_layout: QBoxLayout, label: str, min_v: int, max_v: int, value: int) -> QSpinBox:

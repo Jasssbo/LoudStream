@@ -17,6 +17,3 @@ line-length = 110
 [tool.ruff.lint]
 select = ["E", "F", "W", "B", "I", "UP"]
 
-# The GUI file predates these rules; it is cleaned up when it is split into modules.
-[tool.ruff.lint.per-file-ignores]
-"src/LoudStream.py" = ["E", "W", "I", "UP", "B"]

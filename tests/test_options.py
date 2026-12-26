@@ -121,6 +121,13 @@ def test_standard_description_follows_the_selection(make_dialog):
     assert "-16 LUFS" in control(dialog, "_std_values").text()
 
 
+@pytest.mark.parametrize("smooth, expected", [(1, "Max detail"), (4, "×"), (16, "Max smooth")])
+def test_slider_unit_labels_are_initialized(make_dialog, smooth, expected):
+    dialog = make_dialog(dataclasses.replace(Settings(), waveform_smooth=smooth))
+    assert "FPS" in control(dialog, "_refresh_val").text()
+    assert control(dialog, "_smooth_val").text() == expected
+
+
 def test_reset_keeps_mail_server_and_recipients(make_dialog):
     dialog = make_dialog(CHANGED)
     dialog._reset_defaults()

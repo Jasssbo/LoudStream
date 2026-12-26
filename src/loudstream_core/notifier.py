@@ -227,10 +227,6 @@ class Notifier:
         self._thread: threading.Thread | None = None
 
     @property
-    def config(self) -> SmtpConfig:
-        return self._config
-
-    @property
     def health(self) -> MailHealth:
         return MailHealth(self._error, self._pending)
 

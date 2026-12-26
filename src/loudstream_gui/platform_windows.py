@@ -21,7 +21,6 @@ if IS_WINDOWS:
 
         _KERNEL32 = ctypes.windll.kernel32
 
-        # Win32 Constants
         _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
         _JobObjectExtendedLimitInformation   = 9
 
@@ -84,7 +83,7 @@ def assign_to_job(proc: subprocess.Popen) -> None:
 
 
 # ── Session unlock ──────────────────────────────────────────────────────────
-WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, WTS_SESSION_LOCK = 0x02B1, 0x8, 0x7
+WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK = 0x02B1, 0x8
 NOTIFY_FOR_THIS_SESSION = 0
 
 

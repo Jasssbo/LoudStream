@@ -3,6 +3,20 @@
 Desktop and headless monitor for up to 124 HTTP audio streams. Broadcasters rely on its outage emails, so a
 missed, false or duplicate alert is the worst kind of bug here.
 
+## Read first
+
+Read the skill of an area before changing it. It lists mistakes that were already made there.
+
+| Before you change | Read |
+|---|---|
+| `alerts`, `monitor`, `connectivity`, `retry_policy`, timings, silence detection | `.agents/skills/alert-engine/SKILL.md` |
+| `notifier`, `store`, `store_queue`, `secrets`, SMTP settings | `.agents/skills/smtp-delivery/SKILL.md` |
+| `analyzer`, the DSP part of `stream_worker`, `standards.json`, accuracy claims | `.agents/skills/dsp-metering/SKILL.md` |
+| `Windows/`, dependencies, a release | `.agents/skills/windows-release/SKILL.md` |
+| anything, before you finish; tests | `.agents/skills/test-and-verify/SKILL.md` |
+
+`.claude/skills/` only links to these folders, so that Claude Code finds them. Edit the files in `.agents/skills/`.
+
 ## Architecture
 
 ```text
@@ -17,49 +31,18 @@ stream_worker -> analyzer -> alerts -> notifier -> SMTP
                  client (in each window: LoudStream.py, loudstream_gui/)
 ```
 
-Everything except the GUI is in `src/loudstream_core/`. Each module has one job and a test file of the same name.
+Everything except the GUI is in `src/loudstream_core/`. The first line of each module says what it does:
+`grep -m1 '"""' src/*.py src/loudstream_*/*.py src/loudstream_gui/options/*.py`
 
-| Module | Job |
-|---|---|
-| `stream_worker` | connect, decode, reconnect, waveform and spectrum |
-| `receivers` | runs stream workers in child processes, up to 32 in each; looks like `StreamWorker` to `monitor` |
-| `one_core` | keeps a receiver process on one processor core |
-| `privacy` | hides logins and tokens in addresses; use it for every text shown, logged or mailed |
-| `tls` | verify the certificates of HTTPS streams, and explain a refusal |
-| `retry_policy` | when to try a stream again, `Retry-After`, user agent |
-| `analyzer` | loudness only |
-| `alerts` | decide down / unstable / recovered; pure logic |
-| `notifier` | build and deliver email, retries |
-| `connectivity` | is this PC offline, or the stations? |
-| `store` | incidents and outbox, shared between instances |
-| `heartbeat` | sign of life for the watchdog, which is another process |
-| `watchdog` | decide when LoudStream must be started again, and report it; pure logic |
-| `autostart` | the Windows task that keeps the watchdog running |
-| `launch` | start LoudStream as a program, with or without a window |
-| `startup` | logging, store and monitor |
-| `service` | owns the list of streams and the settings in use; serves any number of windows |
-| `client` | the connection of a window; starts the service, and again after a crash |
-| `store_queue` | writes to `store` in its own thread; monitor and window never wait for the disk |
-| `settings`, `secrets`, `presets` | user files |
-| `usage` | record memory, threads and handles, and judge such a record |
-| `standards` | metering standards: good, borderline or bad values |
-| `monitor` | the only module that knows the others |
+What that does not tell:
 
-The GUI is being moved from `src/LoudStream.py` into `src/loudstream_gui/`. New GUI code goes there.
-
-| Module | Job |
-|---|---|
-| `options/` | the options dialog; each page only fills in and returns its own settings |
-| `stream_card` | show the snapshot of one stream |
-| `overview` | all streams as tiles, and the details of one |
-| `page_bar` | which 16 streams are drawn; warns about the others |
-| `audio_player` | preview through ffplay |
-| `theme` | colours |
-| `platform_windows` | child process cleanup, screen unlock |
-| `runtime` | bundled files, background pool |
-| `src/LoudStream.py` | main window, startup (still to be moved). Monitors nothing itself |
-| `src/LoudStreamHeadless.py` | the monitoring program; loads no Qt. The newest entry in `heartbeat.json` decides who monitors |
-| `src/LoudStreamWatchdog.py` | the second program: starts and ends LoudStream. Loads neither Qt nor FFmpeg |
+- Three programs. `LoudStreamHeadless.py` monitors, `LoudStream.py` is a window and monitors nothing, `LoudStreamWatchdog.py`
+  starts and ends them. The watchdog loads neither Qt nor FFmpeg. The newest entry in `heartbeat.json` decides who monitors.
+- `monitor` is the only place that acts on alert decisions. `alerts` and `watchdog` only decide.
+- `receivers` runs the stream workers in child processes, up to 32 in each. To `monitor` they look like a `StreamWorker`.
+- `monitor` writes to `store` only through `store_queue`: neither it nor a window ever waits for the disk.
+- The GUI is being moved from `src/LoudStream.py` into `src/loudstream_gui/`. New GUI code goes there. A page in `options/`
+  only fills in and returns its own settings.
 
 ## Rules
 
@@ -74,12 +57,16 @@ The GUI is being moved from `src/LoudStream.py` into `src/loudstream_gui/`. New 
    `Service.keep_running()`. The monitor thread itself is checked by the watchdog. A new thread needs the same.
 6. Intervals use `time.monotonic()`; wall-clock time is for text and for the store.
 7. Every alert or email fix starts with a test that fails without it.
-8. Never log or print passwords. Tests never touch the real keyring or user folder (`tests/conftest.py`).
+8. Never log or print passwords. Every address that is shown, logged or mailed goes through `privacy.hide_secrets`. Tests never touch the real keyring or user folder (`tests/conftest.py`).
 9. A number or feature in the README needs a test or a source. Update `README_ita.md` as well.
    A change that users notice goes into `CHANGELOG.md`, a changed label also into `docs/GUIDE.md` and `GUIDE_ita.md`.
 10. Code, comments and UI text are in English.
 11. No third-party services: only the streams, the user's mail server and the user's own machines.
 12. A release that adds, renames, removes or redefines a setting raises `settings.VERSION`. All but an added one need a conversion with a test.
+13. An unusable `settings.json` never turns the emails off silently: `SettingsStore` falls back on `settings.last-good.json`. Only the
+    window repairs the file. The headless program ends with an error if there is no usable copy either.
+14. Do not commit, push, or create or switch branches unless the user asks for exactly that. One request covers one action.
+    Otherwise leave the changes in the working tree and suggest a commit message.
 
 ## Commands
 
@@ -91,5 +78,3 @@ pytest tests/test_gui.py            # about 60 s, real window, stream and mail s
 LOUDSTREAM_EXE=path/to/LoudStream pytest tests/test_packaged.py   # the built program; CI runs it on Windows
 LOUDSTREAM_HOME=/tmp/ls python src/LoudStream.py   # run without touching your real settings
 ```
-
-Detailed instructions per area are in `.agents/skills/`.

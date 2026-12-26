@@ -119,18 +119,18 @@ I test provano anche la finestra reale con una radio locale e un server di posta
 
 ```text
 LoudStream/
-├── AGENTS.md, .agents/skills/    # guidance for AI coding agents
+├── AGENTS.md, .agents/skills/    # istruzioni per agenti AI di sviluppo
 ├── src/
-│   ├── LoudStream.py             # a window
-│   ├── LoudStreamHeadless.py     # start here: the monitoring
-│   ├── LoudStreamWatchdog.py     # starts LoudStream again if it stops
-│   ├── loudstream_gui/           # PyQt6 widgets
-│   ├── loudstream_core/          # monitoring core, no GUI
+│   ├── LoudStream.py             # una finestra
+│   ├── LoudStreamHeadless.py     # inizia qui: il monitoraggio
+│   ├── LoudStreamWatchdog.py     # riavvia LoudStream se si ferma
+│   ├── loudstream_gui/           # widget PyQt6
+│   ├── loudstream_core/          # nucleo di monitoraggio, senza GUI
 │   ├── requirements.txt
-│   └── customization/            # shipped defaults: standards.json, Default.csv
-├── requirements.lock             # exact versions for tests and builds, Python 3.12
+│   └── customization/            # preset e standard predefiniti: standards.json, Default.csv
+├── requirements.lock             # versioni esatte per test e build, Python 3.12
 ├── tests/
-└── Windows/                      # PyInstaller spec, Inno Setup script, ffmpeg_bin/
+└── Windows/                      # spec PyInstaller, script Inno Setup, ffmpeg_bin/
 ```
 
 I dati utente (preset, impostazioni, allarmi non inviati, log) sono in `%LOCALAPPDATA%\LoudStream` su Windows e in `~/.config/LoudStream` su Linux. I dati della versione 1.1 vengono copiati lì una sola volta al primo avvio. Se torni a una versione precedente, questa conserva il file delle impostazioni più recente come copia `.bak` prima di salvare il proprio (dalla 1.2 in poi).
@@ -213,7 +213,7 @@ Dipendenze principali contenute in [`src/requirements.txt`](src/requirements.txt
 - `pyqtgraph` - Rendering grafico ad alte prestazioni
 - `numpy` - Calcolo vettoriale e ring buffer
 - `scipy` - Elaborazione del segnale digitale e filtri IIR di pesatura K
-- `pyloudnorm` - Misurazione di riferimento EBU R128 / ITU-R BS.1770
+- `pyloudnorm` - Coefficienti di pesatura K di fallback per sample rate diversi da 44,1/48 kHz (e verifiche di riferimento nei test)
 - `av` - Binding C di PyAV per demuxing e decodifica tramite FFmpeg
 - `keyring` - Custodia della password SMTP (Linux)
 
@@ -221,25 +221,23 @@ Dipendenze principali contenute in [`src/requirements.txt`](src/requirements.txt
 
 ### Creazione dell'Eseguibile con PyInstaller (Opzionale)
 
-È possibile compilare l'eseguibile sia dalla cartella `Windows/` che direttamente dalla root del progetto:
+Dalla cartella principale del repository:
 
 ```powershell
+# Su Windows PowerShell
 pip install --require-hashes -r requirements.lock
-
-# Crea l'eseguibile dalla directory Windows
-cd Windows && pyinstaller LoudStream.spec
-
+python Windows/prepare_build.py
+pyinstaller --distpath Windows/dist --workpath Windows/build Windows/LoudStream.spec
 ```
 
-L'eseguibile compilato verrà salvato in `dist/LoudStream/LoudStream.exe`. Lo script di Inno Setup (`installer.iss`) rileva automaticamente la cartella `dist` in entrambe le posizioni (`Windows/dist` oppure `dist` nella root).
+`Windows/prepare_build.py` scarica `ffplay.exe` (build di [gyan.dev](https://www.gyan.dev/ffmpeg/builds/), versione e checksum fissati) e raccoglie le licenze. L'eseguibile compilato verrà salvato in `Windows/dist/LoudStream/LoudStream.exe`.
 
 ---
 
 ### Creazione dell'Installer con Inno Setup (Opzionale)
 
 1. Installa [Inno Setup](https://jrsoftware.org/isinfo.php).
-2. Dopo la build qui sopra, esegui `python Windows/prepare_build.py`. Scarica `ffplay.exe` (build di [gyan.dev](https://www.gyan.dev/ffmpeg/builds/), versione e checksum fissati) e raccoglie le licenze.
-3. Compila con:
+2. Dopo i passaggi qui sopra, compila con:
 
 ```powershell
 iscc Windows/installer.iss

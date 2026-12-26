@@ -193,7 +193,6 @@ class OptionsDialog(QDialog):
             scroll_layout.addWidget(widget)
         scroll_layout.addStretch()
 
-        # Finalize scroll area
         scroll.setWidget(scroll_content)
         layout.addWidget(scroll, 1)
 

@@ -17,14 +17,14 @@ import LoudStream  # noqa: E402
 import LoudStreamHeadless  # noqa: E402
 from loudstream_core.alerts import State  # noqa: E402
 from loudstream_core.client import ServiceClient  # noqa: E402
-from loudstream_core.monitor import Monitor, smtp_config  # noqa: E402
-from loudstream_core.notifier import Notifier  # noqa: E402
+from loudstream_core.monitor import Monitor  # noqa: E402
+from loudstream_core.notifier import Notifier, smtp_config  # noqa: E402
 from loudstream_core.presets import PresetStream  # noqa: E402
 from loudstream_core.service import Service  # noqa: E402
 from loudstream_core.settings import Settings, SettingsStore  # noqa: E402
 from loudstream_core.store import AlertStore  # noqa: E402
 from loudstream_core.usage import read_rows  # noqa: E402
-from loudstream_gui.runtime import collect_garbage_here  # noqa: E402
+from loudstream_gui.runtime import bundled, collect_garbage_here  # noqa: E402
 from loudstream_gui.theme import GREEN, RED  # noqa: E402
 
 
@@ -364,3 +364,7 @@ def test_garbage_is_collected_by_the_thread_of_the_window(app):
     finally:
         timer.stop()
         gc.enable()
+
+
+def test_icon_is_found_in_the_source_tree():
+    assert bundled("icons", "LoudStream.ico").is_file()

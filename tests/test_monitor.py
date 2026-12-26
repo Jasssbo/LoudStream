@@ -10,8 +10,8 @@ from fakes import wait_for
 
 from loudstream_core.alerts import Problem, Reading, State
 from loudstream_core.connectivity import LOCAL, ConnectionCheck
-from loudstream_core.monitor import Monitor, fill_template, format_duration, smtp_config
-from loudstream_core.notifier import Delivery, Notifier
+from loudstream_core.monitor import Monitor, fill_template, format_duration
+from loudstream_core.notifier import Delivery, Notifier, smtp_config
 from loudstream_core.settings import Settings
 from loudstream_core.store import AlertStore, stream_key
 from loudstream_core.stream_worker import Levels

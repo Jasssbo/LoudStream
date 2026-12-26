@@ -10,8 +10,8 @@ from fakes import wait_for
 
 from loudstream_core import receivers
 from loudstream_core.alerts import Reading, State
-from loudstream_core.monitor import Monitor, smtp_config
-from loudstream_core.notifier import Notifier
+from loudstream_core.monitor import Monitor
+from loudstream_core.notifier import Notifier, smtp_config
 from loudstream_core.receivers import ReceiverPool, RemoteWorker, Status, _Host
 from loudstream_core.settings import Settings
 from loudstream_core.store import AlertStore

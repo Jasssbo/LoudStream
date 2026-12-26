@@ -1,4 +1,4 @@
-"""Joins stream workers, alert rules and email. The only module that knows all the others.
+"""Joins stream workers, alert rules and email. The only place that acts on alert decisions.
 
 A front end adds streams, reads :class:`StreamSnapshot` and shows it. It takes no alert
 decisions, so monitoring works the same with a window, without one, or with a frozen one.

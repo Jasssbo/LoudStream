@@ -53,7 +53,7 @@
     "lufs_warning": 3.0,
     "corr_warning": 0.3,
     "corr_critical": 0.0,
-    "description": "YouTube normalizes to -14 LUFS. Phase Correlation >= 0.3 recommended"
+    "description": "YouTube normalizes to -14 LUFS."
   },
   "Apple Music / iTunes": {
     "lufs_target": -16.0,
@@ -61,7 +61,7 @@
     "lufs_warning": 3.0,
     "corr_warning": 0.3,
     "corr_critical": 0.0,
-    "description": "Apple Sound Check normalizes to -16 LUFS. Phase Correlation >= 0.3"
+    "description": "Apple Sound Check normalizes to -16 LUFS."
   },
   "Amazon Music": {
     "lufs_target": -14.0,
@@ -69,7 +69,7 @@
     "lufs_warning": 3.0,
     "corr_warning": 0.3,
     "corr_critical": 0.0,
-    "description": "Amazon Music normalizes to -14 LUFS. Phase Correlation >= 0.3"
+    "description": "Amazon Music normalizes to -14 LUFS."
   },
   "Netflix": {
     "lufs_target": -27.0,
@@ -77,7 +77,7 @@
     "lufs_warning": 3.0,
     "corr_warning": 0.3,
     "corr_critical": 0.0,
-    "description": "Netflix dialogue-anchored. Target ~ -27 LUFS dialogue, Phase Correlation >= 0.3"
+    "description": "Netflix deliveries. Loudness of the dialogue -27 LUFS."
   },
   "ATSC A/85 (USA Broadcast)": {
     "lufs_target": -24.0,
@@ -85,7 +85,7 @@
     "lufs_warning": 3.0,
     "corr_warning": 0.3,
     "corr_critical": 0.0,
-    "description": "USA/Canada broadcast standard. Target -24 LKFS ±2 dB, Phase Correlation >= 0.3"
+    "description": "Broadcast in the USA and Canada. Target -24 LKFS ±2 dB."
   },
   "ARIB TR-B32 (Japan)": {
     "lufs_target": -24.0,
@@ -93,6 +93,6 @@
     "lufs_warning": 3.0,
     "corr_warning": 0.3,
     "corr_critical": 0.0,
-    "description": "Japanese broadcast standard. Target -24 LUFS, Phase Correlation >= 0.3"
+    "description": "Broadcast in Japan. Target -24 LUFS."
   }
 }

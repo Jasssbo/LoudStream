@@ -5,7 +5,9 @@ description: Email alert delivery, retries, outbox, SMTP settings and password s
 
 # Email delivery
 
-`Monitor` -> `AlertStore.report_problem/report_recovery` (one transaction: incident + outbox) -> `Notifier` thread -> `deliver()`.
+`Monitor` -> `StoreQueue` -> `AlertStore.report_problem/report_recovery` (one transaction: incident + outbox) -> `Notifier` thread -> `deliver()`.
+
+Two others put mail into the same outbox: `LoudStreamHeadless` reports problems of its start (`report_problem` with a cooldown, or systemd's restarts would send one each time), and `watchdog` reports restarts (`AlertStore.notify`).
 
 ## Guarantees to keep
 - **Not lost**: mail stays in SQLite until accepted. Retry 15 s to 5 min, 15 min after a rejected login, dropped after 24 h with a log entry.

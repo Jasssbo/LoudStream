@@ -22,8 +22,7 @@ class DisplayPage(QWidget):
         ff_layout = QVBoxLayout(grp_ff)
         ff_layout.setSpacing(8)
 
-        # Probesize
-        self._probe_slider, self._probe_spin, _ = add_slider_row(
+        self._probe_slider, _, _ = add_slider_row(
             ff_layout,
             "Probesize (KB)",
             min_v=8, max_v=200, value=settings.probesize // 1000,
@@ -31,7 +30,6 @@ class DisplayPage(QWidget):
             tip="Bytes analyzed on connection to detect stream codec. Less = faster, more = stable"
         )
 
-        # Analyze duration
         self._analyze_slider, self._analyze_spin, _ = add_slider_row(
             ff_layout,
             "Analyze duration (ms)",
@@ -46,7 +44,6 @@ class DisplayPage(QWidget):
         disp_layout = QVBoxLayout(grp_disp)
         disp_layout.setSpacing(8)
 
-        # Refresh rate
         self._refresh_slider, self._refresh_spin, self._refresh_val = add_slider_row(
             disp_layout,
             "Refresh UI (ms)",
@@ -54,20 +51,25 @@ class DisplayPage(QWidget):
             unit="ms",
             tip="UI refresh interval. 20ms=50FPS (smooth), 100ms=10FPS (light)"
         )
-        self._refresh_slider.valueChanged.connect(
-            lambda v: self._refresh_val.setText(f"ms ({1000 // v} FPS)"))
+        def show_refresh(v: int) -> None:
+            self._refresh_val.setText(f"ms ({1000 // v} FPS)")
 
-        # Waveform smoothing
-        self._smooth_slider, self._smooth_spin, self._smooth_val = add_slider_row(
+        self._refresh_slider.valueChanged.connect(show_refresh)
+        show_refresh(settings.refresh_ms)
+
+        self._smooth_slider, _, self._smooth_val = add_slider_row(
             disp_layout,
             "Waveform smoothing",
             min_v=1, max_v=16, value=settings.waveform_smooth,
             unit="×",
             tip="Waveform decimation. 1=max detail/CPU, 16=very smooth/light"
         )
-        self._smooth_slider.valueChanged.connect(
-            lambda v: self._smooth_val.setText(
-                {1: "Max detail", 16: "Max smooth"}.get(v, "×")))
+
+        def show_smooth(v: int) -> None:
+            self._smooth_val.setText({1: "Max detail", 16: "Max smooth"}.get(v, "×"))
+
+        self._smooth_slider.valueChanged.connect(show_smooth)
+        show_smooth(settings.waveform_smooth)
 
         layout.addWidget(grp_disp)
 
@@ -75,7 +77,6 @@ class DisplayPage(QWidget):
         meter_layout = QVBoxLayout(grp_meter)
         meter_layout.setSpacing(8)
 
-        # Combobox standard
         std_row = QHBoxLayout()
         std_row.setSpacing(12)
         std_lbl = QLabel("Standard")
@@ -86,7 +87,6 @@ class DisplayPage(QWidget):
         self._metering_combo = QComboBox()
         self._metering_combo.setMinimumHeight(28)
 
-        # All available standards
         for std_name in self._standards:
             self._metering_combo.addItem(std_name, std_name)
 
@@ -97,7 +97,6 @@ class DisplayPage(QWidget):
         std_row.addWidget(self._metering_combo, 1)
         meter_layout.addLayout(std_row)
 
-        # Description of the standard
         self._std_desc = QLabel()
         self._std_desc.setWordWrap(True)
         self._std_desc.setStyleSheet(
@@ -105,7 +104,6 @@ class DisplayPage(QWidget):
         self._std_desc.setMinimumHeight(42)
         meter_layout.addWidget(self._std_desc)
 
-        # Info target values
         self._std_values = QLabel()
         self._std_values.setStyleSheet(
             f"color: {ACCENT}; font-size: 14px; font-family: 'Courier New'; font-weight: bold; "
@@ -113,7 +111,6 @@ class DisplayPage(QWidget):
         self._std_values.setAlignment(Qt.AlignmentFlag.AlignCenter)
         meter_layout.addWidget(self._std_values)
 
-        # Update the description when the selection changes
         self._metering_combo.currentTextChanged.connect(self._update_metering_desc)
         self._update_metering_desc(self._metering_combo.currentText())
 
@@ -137,7 +134,6 @@ class DisplayPage(QWidget):
             max(0, self._metering_combo.findData(defaults.metering_standard)))
 
     def _update_metering_desc(self, std_name: str):
-        """Updates the description and target values for the selected standard."""
         std = self._standards[std_name]
         self._std_desc.setText(std.description)
         self._std_values.setText(

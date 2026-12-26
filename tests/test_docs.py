@@ -9,7 +9,8 @@ from loudstream_core import __version__
 
 ROOT = Path(__file__).parents[1]
 GUIDES = ["GUIDE.md", "GUIDE_ita.md"]
-PAGES = ["README.md", "README_ita.md", "SECURITY.md", *(f"docs/{g}" for g in GUIDES)]
+PAGES = ["README.md", "README_ita.md", "SECURITY.md", "docs/README.md", "docs/RELEASE.md",
+         *(f"docs/{g}" for g in GUIDES)]
 _SOURCE = "\n".join(p.read_text(encoding="utf-8") for p in [
     ROOT / "src" / "LoudStream.py", *(ROOT / "src" / "loudstream_gui").rglob("*.py")])
 _LABELS = [

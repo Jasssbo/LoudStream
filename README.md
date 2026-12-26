@@ -214,7 +214,7 @@ Core dependencies in [`src/requirements.txt`](src/requirements.txt):
 - `pyqtgraph` - Hardware-accelerated real-time graphics
 - `numpy` - Vectorized array calculations and ring buffers
 - `scipy` - Digital signal processing and IIR K-weighting filtering
-- `pyloudnorm` - EBU R128 / ITU-R BS.1770 reference metering
+- `pyloudnorm` - Fallback K-weighting coefficients for sample rates other than 44.1/48 kHz (and reference checks in tests)
 - `av` - PyAV C-bindings for FFmpeg demuxing and decoding
 - `keyring` - SMTP password storage (Linux)
 
@@ -222,25 +222,23 @@ Core dependencies in [`src/requirements.txt`](src/requirements.txt):
 
 ### Creating the Executable with PyInstaller (Optional)
 
-You can build the executable from either the `Windows/` folder or the repository root:
+From the repository root:
 
 ```powershell
 # On Windows PowerShell
 pip install --require-hashes -r requirements.lock
-
-# Run the build from the Windows directory
-cd Windows && pyinstaller LoudStream.spec
+python Windows/prepare_build.py
+pyinstaller --distpath Windows/dist --workpath Windows/build Windows/LoudStream.spec
 ```
 
-The executable will be generated in `dist/LoudStream/LoudStream.exe`. Inno Setup automatically detects the build output in either `Windows/dist` or root `dist`.
+`Windows/prepare_build.py` downloads `ffplay.exe` ([gyan.dev](https://www.gyan.dev/ffmpeg/builds/) build, fixed version and checksum) and collects the licenses. The executable will be generated in `Windows/dist/LoudStream/LoudStream.exe`.
 
 ---
 
 ### Creating the Windows Installer with Inno Setup (Optional)
 
 1. Install [Inno Setup](https://jrsoftware.org/isinfo.php).
-2. After the build above, run `python Windows/prepare_build.py`. It downloads `ffplay.exe` ([gyan.dev](https://www.gyan.dev/ffmpeg/builds/) build, fixed version and checksum) and collects the licenses.
-3. Compile with:
+2. After the steps above, compile with:
 
 ```powershell
 iscc Windows/installer.iss

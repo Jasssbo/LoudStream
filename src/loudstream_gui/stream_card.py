@@ -56,10 +56,10 @@ class StreamCard(QFrame):
     remove_requested = pyqtSignal(object)
     listen_requested = pyqtSignal(object)   # emitted to start or stop listening
 
-    def __init__(self, monitor: ServiceClient, stream_id: int, stream: PresetStream, index: int,
+    def __init__(self, client: ServiceClient, stream_id: int, stream: PresetStream, index: int,
                  settings: Settings, standard: MeteringStandard, parent=None):
         super().__init__(parent)
-        self._monitor, self.stream_id = monitor, stream_id
+        self._client, self.stream_id = client, stream_id
         self.apply_settings(settings, standard)
         self.url = stream.url
         self._address = hide_secrets(stream.url)   # for display
@@ -81,10 +81,6 @@ class StreamCard(QFrame):
     def apply_settings(self, settings: Settings, standard: MeteringStandard):
         self._settings, self._standard = settings, standard
 
-    @property
-    def stream(self) -> PresetStream:
-        return PresetStream(self._custom_name, self.url, self._email)
-
     # ── UI ────────────────────────────────────────────────────────────────────
     def _build_ui(self):
         self.setObjectName("StreamCard")
@@ -95,41 +91,36 @@ class StreamCard(QFrame):
                 border-radius: 8px;
             }}
         """)
-        # Allow cards to shrink to fit 4x4 grid (16 streams) on 700px height window
-        # Calculation: (700 - ~120 toolbar) / 4 rows - 4 spacing = ~140px per card
-        self.setMinimumHeight(145)  # Compact height for 4x4 grid
-        self.setMinimumWidth(300)   # Minimum width to fit 4 columns
+        # 16 cards must fit in 4 rows and 4 columns, also in a small window
+        self.setMinimumHeight(145)
+        self.setMinimumWidth(300)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(6, 4, 6, 4)  # Tighter margins for compact fit
-        root.setSpacing(3)  # Minimal spacing
+        root.setContentsMargins(6, 4, 6, 4)
+        root.setSpacing(3)
 
         # ── Header ──────────────────────────────────────────────────────────
         header = QHBoxLayout()
-        header.setSpacing(4)  # Compact header spacing
+        header.setSpacing(4)
 
-        # Status dot
         self._status_dot = QLabel("●")
         self._status_dot.setFont(QFont("Courier", 10))
         self._status_dot.setStyleSheet(f"color: {YELLOW};")
         self._status_dot.setFixedWidth(14)
 
-        # Index number
         self._index_label = QLabel(f"#{self.index + 1}")
         self._index_label.setStyleSheet(f"color: {TEXT_DIM}; font-size: 10px; font-family: 'Courier New';")
         self._index_label.setFixedWidth(22)
 
-        # Editable name — shows URL as dark tooltip
         default_name = self._custom_name or self._short_url()
         self._name_edit = QLineEdit(default_name)
         self._name_edit.setPlaceholderText("Stream…")
         self._name_edit.setToolTip(self._address)
-        self._name_edit.setFixedHeight(22)  # Compact header
+        self._name_edit.setFixedHeight(22)
         self._name_edit.setStyleSheet(self._name_style(TEXT))
         self._name_edit.editingFinished.connect(self._on_name_changed)
 
-        # Email button (visible only if email is set)
         self._email_btn = QPushButton("✉")
         self._email_btn.setFixedSize(20, 20)
         self._email_btn.setToolTip(f"Contact: {self._email}" if self._email else "No email")
@@ -151,14 +142,12 @@ class StreamCard(QFrame):
         self._email_btn.setEnabled(bool(self._email))
         self._email_btn.clicked.connect(self._send_email)
 
-        # Listen button
         self._listen_btn = QPushButton("▶")
-        self._listen_btn.setFixedSize(22, 20)  # Compact square button
+        self._listen_btn.setFixedSize(22, 20)
         self._listen_btn.setToolTip("Listen to stream")
         self._listen_btn.setStyleSheet(self._listen_btn_style(False))
         self._listen_btn.clicked.connect(lambda: self.listen_requested.emit(self))
 
-        # Remove button
         self.remove_btn = remove_btn = QPushButton("✕")
         remove_btn.setToolTip("Stop monitoring this stream and remove it")
         remove_btn.setObjectName("closeBtn")
@@ -187,29 +176,27 @@ class StreamCard(QFrame):
         header.addWidget(remove_btn)
         root.addLayout(header)
 
-        # ── Waveform Stereo: L top (cyan), R bottom (magenta) ──────────
+        # ── Waveform: left channel on top, right channel below ──────────────
         self._plot = pg.PlotWidget(background=BG_CARD2)
         self._plot.disableAutoRange()
-        self._plot.setMinimumHeight(36)  # Compact mode for 4x4 grid
+        self._plot.setMinimumHeight(36)
         self._plot.hideAxis("left")
         self._plot.hideAxis("bottom")
         self._plot.setMouseEnabled(x=False, y=False)
         self._plot.setXRange(0, WAVEFORM_HISTORY, padding=0)
         self._plot.setYRange(-1.05, 1.05, padding=0)
         self._plot.getPlotItem().setContentsMargins(0, 0, 0, 0)
-        # Disable right-click context menu (removes irrelevant pyqtgraph options)
         self._plot.getPlotItem().getViewBox().setMenuEnabled(False)
-        # Set tick font on hidden axes to prevent QFont warning
+        # Also for hidden axes, or Qt warns about the font
         self._plot.getPlotItem().getAxis('left').setStyle(tickFont=QFont("Courier New", 9))
         self._plot.getPlotItem().getAxis('bottom').setStyle(tickFont=QFont("Courier New", 9))
 
-        # Center separator line L/R
         center_line = pg.InfiniteLine(
             pos=0, angle=0, pen=pg.mkPen(color=GRAY, width=1, style=Qt.PenStyle.DotLine))
         self._plot.addItem(center_line)
 
-        pen_l = pg.mkPen(color=CHANNEL_L, width=1)     # L = cyan (top)
-        pen_r = pg.mkPen(color=CHANNEL_R, width=1)  # R = magenta (bottom)
+        pen_l = pg.mkPen(color=CHANNEL_L, width=1)
+        pen_r = pg.mkPen(color=CHANNEL_R, width=1)
         self._curve_l = self._plot.plot([], [], pen=pen_l)
         self._curve_r = self._plot.plot([], [], pen=pen_r)
         root.addWidget(self._plot, 1)
@@ -217,17 +204,15 @@ class StreamCard(QFrame):
         # ── Spectrum Analyzer ─────────────────────────────────────────────────
         self._spectrum_plot = pg.PlotWidget(background=BG_CARD2)
         self._spectrum_plot.disableAutoRange()
-        self._spectrum_plot.setMinimumHeight(26)  # Compact for 4x4 grid
-        self._spectrum_plot.setMaximumHeight(45)   # Limit growth
+        self._spectrum_plot.setMinimumHeight(26)
+        self._spectrum_plot.setMaximumHeight(45)
         self._spectrum_plot.setMouseEnabled(x=False, y=False)
         self._spectrum_plot.setYRange(-80, 0, padding=0.05)
-        # Logarithmic X axis: 20Hz to 20kHz
+        # The X values are logarithms: 20 Hz to 20 kHz
         self._spectrum_plot.setXRange(np.log10(20), np.log10(20000), padding=0)
         self._spectrum_plot.getPlotItem().setContentsMargins(0, 0, 0, 0)
-        # Disable right-click context menu (removes irrelevant pyqtgraph options)
         self._spectrum_plot.getPlotItem().getViewBox().setMenuEnabled(False)
 
-        # Configure left axis with dB labels
         left_axis = self._spectrum_plot.getPlotItem().getAxis('left')
         left_axis.setStyle(tickLength=-5, tickTextOffset=2, tickFont=QFont("Courier New", 8))
         left_axis.setPen(pg.mkPen(color=GRAY, width=1))
@@ -236,27 +221,23 @@ class StreamCard(QFrame):
         db_ticks = [(-60, "-60"), (-10, "-10")]
         left_axis.setTicks([db_ticks])
 
-        # Configure bottom axis with frequency labels
         bottom_axis = self._spectrum_plot.getPlotItem().getAxis('bottom')
         bottom_axis.setStyle(tickLength=-5, tickTextOffset=2, tickFont=QFont("Courier New", 9))
         bottom_axis.setPen(pg.mkPen(color=GRAY, width=1))
         bottom_axis.setTextPen(pg.mkPen(color=TEXT_DIM))
-        # Custom ticks at 20Hz, 100Hz, 1kHz, 10kHz, 20kHz
         freq_ticks = [(np.log10(20), "20"), (np.log10(100), "100"),
                       (np.log10(1000), "1k"), (np.log10(10000), "10k"), (np.log10(20000), "20k")]
         bottom_axis.setTicks([freq_ticks])
 
-        # Add grid
         self._spectrum_plot.showGrid(x=True, y=False, alpha=0.3)
 
-        # Spectrum curves (same colours as waveform)
         pen_spec_l = pg.mkPen(color=CHANNEL_L, width=1.5)
         pen_spec_r = pg.mkPen(color=CHANNEL_R, width=1.5)
         self._spectrum_curve_l = self._spectrum_plot.plot([], [], pen=pen_spec_l)
         self._spectrum_curve_r = self._spectrum_plot.plot([], [], pen=pen_spec_r)
         root.addWidget(self._spectrum_plot)
 
-        # ── LUFS + TP Meter ───────────────────────────────────────────────────
+        # ── Loudness and phase ────────────────────────────────────────────────
         meter_row = QHBoxLayout()
         meter_row.setSpacing(8)
 
@@ -275,7 +256,7 @@ class StreamCard(QFrame):
         self._lufs_bar.setRange(0, 100)
         self._lufs_bar.setValue(0)
         self._lufs_bar.setTextVisible(False)
-        self._lufs_bar.setFixedHeight(8)  # Compact bar
+        self._lufs_bar.setFixedHeight(8)
         self._lufs_bar.setStyleSheet(f"""
             QProgressBar {{
                 background: {BG_CARD};
@@ -318,7 +299,7 @@ class StreamCard(QFrame):
             QToolTip {{
                 background-color: #000000;
                 color: #ffffff;
-                border: 1px solid #3a3f52;
+                border: 1px solid {GRAY};
                 padding: 4px 6px;
                 font-family: 'Courier New';
                 font-size: 11px;
@@ -387,7 +368,7 @@ class StreamCard(QFrame):
         else:
             self._custom_name = txt
         if self._custom_name != before:
-            self._monitor.rename(self.stream_id, self._custom_name)
+            self._client.rename(self.stream_id, self._custom_name)
         self._refresh_name_display()
 
     def _send_email(self):
@@ -395,7 +376,6 @@ class StreamCard(QFrame):
         if not self._email:
             return
         stream_name = self._custom_name or self._short_url()
-        # Use configurable email template with safe placeholder substitution
         values = {"stream_name": stream_name, "stream_url": self._address}
         subject = fill_template(self._settings.email_subject, **values)
         body = fill_template(self._settings.email_body, **values)
@@ -462,7 +442,7 @@ class StreamCard(QFrame):
             self._clear_curves()
 
     def refresh_display(self):
-        snap = self._monitor.snapshot(self.stream_id)
+        snap = self._client.snapshot(self.stream_id)
         if snap is None:
             self._show_nothing()
             return
@@ -507,7 +487,7 @@ class StreamCard(QFrame):
             if self._curves_shown:
                 self._curves_shown = False
                 self._clear_curves()
-        elif self._monitor.copy_display(self.stream_id, self._display):
+        elif self._client.copy_display(self.stream_id, self._display):
             self._curves_shown = True
             d = self._display
             self._curve_l.setData(WAVEFORM_X, d.waveform[0], skipFiniteCheck=True)

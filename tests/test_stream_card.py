@@ -1,4 +1,4 @@
-"""What a card shows for each snapshot, with a stand-in for the monitor."""
+"""What a card shows for each snapshot, with a stand-in for the service."""
 
 import os
 from dataclasses import replace
@@ -19,7 +19,7 @@ from loudstream_gui.stream_card import StreamCard  # noqa: E402
 from loudstream_gui.theme import GRAY, GREEN, RED, TEXT_DIM, YELLOW  # noqa: E402
 
 
-class FakeMonitor:
+class FakeClient:
     shown = None
     renamed = None
 
@@ -36,14 +36,14 @@ class FakeMonitor:
 @pytest.fixture
 def card():
     app = QApplication.instance() or QApplication([])
-    card = StreamCard(FakeMonitor(), 1, PresetStream("", "http://x.test/radio", ""), 0, Settings(),
+    card = StreamCard(FakeClient(), 1, PresetStream("", "http://x.test/radio", ""), 0, Settings(),
                       MeteringStandard("R128", -23))
     card.app = app  # keep the application alive as long as the card
     return card
 
 
 def show(card, state, problem=None, seconds=0, connected=True, lufs=-23.0, corr=0.9, error=""):
-    card._monitor.shown = StreamSnapshot(state, problem, seconds, connected, Levels(lufs, corr), error)
+    card._client.shown = StreamSnapshot(state, problem, seconds, connected, Levels(lufs, corr), error)
     card.refresh_display()
     return card._lufs_label.text(), card._lufs_label.property("shown_color"), card._last_border[0]
 
@@ -84,25 +84,25 @@ def test_connection_error_marks_the_name_and_clears_again(card):
 def test_warning_sign_never_becomes_part_of_the_name(card):
     card._name_edit.setText("⚠ Radio One")
     card._on_name_changed()
-    assert card.stream.name == card._monitor.renamed == "Radio One"
+    assert card._custom_name == card._client.renamed == "Radio One"
 
 
 def test_password_in_the_address_is_not_shown():
     app = QApplication.instance() or QApplication([])
     url = "http://me:hunter2@x.test/radio"
-    card = StreamCard(FakeMonitor(), 1, PresetStream("", url, ""), 0, Settings(),
+    card = StreamCard(FakeClient(), 1, PresetStream("", url, ""), 0, Settings(),
                       MeteringStandard("R128", -23))
     show(card, State.DOWN, Problem.DISCONNECTED, 40, error="refused")
     assert "x.test/radio" in card._name_edit.text()
     assert "hunter2" not in card._name_edit.text() + card._name_edit.toolTip()
     card._on_name_changed()
-    assert card.stream.name == "" and card.stream.url == url    # still saved and used
+    assert card._client.renamed is None and card.url == url      # the address is no name, and still in use
     assert app
 
 
 def test_without_data_nothing_looks_good(card):
     show(card, State.UP)
-    card._monitor.shown = None
+    card._client.shown = None
     card.refresh_display()
     assert card._lufs_label.text() == "NO DATA" and card._status_dot.property("shown_color") != GREEN
     assert not card._curves_shown
@@ -110,14 +110,14 @@ def test_without_data_nothing_looks_good(card):
 
 def test_name_from_another_window(card):
     card.set_name("Radio Two")
-    assert card._name_edit.text() == "Radio Two" and card._monitor.renamed is None
+    assert card._name_edit.text() == "Radio Two" and card._client.renamed is None
     card._on_name_changed()
-    assert card._monitor.renamed is None        # nothing was edited here
+    assert card._client.renamed is None        # nothing was edited here
 
 
 def test_silent_channel_is_marked(card):
     show(card, State.UP)
-    card._monitor.shown = replace(card._monitor.shown, dead_channel="left")
+    card._client.shown = replace(card._client.shown, dead_channel="left")
     card.refresh_display()
     assert (card._corr_label.text(), card._last_border[0]) == ("⚠ NO LEFT", YELLOW)
     assert card._lufs_label.text() == "LUFS -23.0"

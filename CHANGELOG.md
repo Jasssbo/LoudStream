@@ -38,6 +38,7 @@ What changes for the people who use LoudStream. The newest version is first.
 ### Installer
 - `ffmpeg.exe` was not needed and is removed. `ffplay.exe` is a fixed version, and all licenses are included.
 - User data is now in `%LOCALAPPDATA%\LoudStream`. Presets and settings of 1.1 are copied there once.
+- The Start menu entry to uninstall is in the language of the installer.
 
 ## 1.1.0 (2026-10-31)
 

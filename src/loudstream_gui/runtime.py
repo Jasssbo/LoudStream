@@ -20,7 +20,10 @@ atexit.register(BACKGROUND.shutdown, wait=False, cancel_futures=True)
 
 def bundled(*parts: str) -> Path:
     """Locate a file shipped with the application (source tree, installed, or PyInstaller)."""
-    roots = (BASE_DIR, BASE_DIR / "_internal", Path(getattr(sys, "_MEIPASS", BASE_DIR)))
+    if getattr(sys, "frozen", False):
+        roots = (BASE_DIR, BASE_DIR / "_internal", Path(getattr(sys, "_MEIPASS", BASE_DIR)))
+    else:
+        roots = (BASE_DIR, BASE_DIR.parent / "Windows")     # the icon is there
     return next((r.joinpath(*parts) for r in roots if r.joinpath(*parts).exists()), BASE_DIR.joinpath(*parts))
 
 

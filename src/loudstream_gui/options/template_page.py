@@ -18,14 +18,12 @@ class TemplatePage(QWidget):
         email_layout = QVBoxLayout(grp_email)
         email_layout.setSpacing(8)
 
-        # Info label
         email_info = QLabel(
             "Customize subject and body for the email button. Placeholders: {stream_name}, {stream_url}")
         email_info.setWordWrap(True)
         email_info.setStyleSheet(f"color: {TEXT_DIM}; font-size: 12px; font-family: 'Courier New';")
         email_layout.addWidget(email_info)
 
-        # Subject
         subj_lbl = QLabel("Subject:")
         subj_lbl.setStyleSheet(LABEL_STYLE)
         email_layout.addWidget(subj_lbl)
@@ -45,7 +43,6 @@ class TemplatePage(QWidget):
         """)
         email_layout.addWidget(self._email_subject)
 
-        # Body
         body_lbl = QLabel("Body:")
         body_lbl.setStyleSheet(LABEL_STYLE)
         email_layout.addWidget(body_lbl)

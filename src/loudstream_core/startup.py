@@ -9,8 +9,8 @@ import threading
 from pathlib import Path
 
 from . import __version__
-from .monitor import Monitor, smtp_config
-from .notifier import Notifier
+from .monitor import Monitor
+from .notifier import Notifier, smtp_config
 from .receivers import ReceiverPool
 from .settings import Settings
 from .store import AlertStore

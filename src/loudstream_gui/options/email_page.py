@@ -17,8 +17,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from loudstream_core.monitor import smtp_config
-from loudstream_core.notifier import SmtpConfig, deliver, describe_error, split_recipients
+from loudstream_core.notifier import SmtpConfig, deliver, describe_error, smtp_config, split_recipients
 from loudstream_core.settings import SECURITY_MODES, Settings
 
 from ..runtime import BACKGROUND
@@ -35,7 +34,6 @@ class EmailPage(QWidget):
         layout.setSpacing(8)
         layout.setContentsMargins(0, 0, 0, 0)
 
-        # Global alert recipient email
         dest_lbl = QLabel("Global recipients (separate several with a comma):")
         layout.addWidget(dest_lbl)
         self._global_email_edit = QLineEdit(settings.global_alert_email)
@@ -49,7 +47,6 @@ class EmailPage(QWidget):
         """)
         layout.addWidget(self._global_email_edit)
 
-        # SMTP settings
         self._smtp_enabled_chk = QCheckBox("Send alerts by email")
         self._smtp_enabled_chk.setChecked(settings.smtp_enabled)
         self._smtp_enabled_chk.setStyleSheet(
