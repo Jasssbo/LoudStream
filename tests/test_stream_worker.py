@@ -134,6 +134,16 @@ def test_segmented_audio_lasts_for_its_playing_time(clock):
     assert worker.reading().last_audio == clock.now + 20     # never trusted for longer
 
 
+@pytest.mark.parametrize("level, silent", [(-47, True), (-43, False)])
+def test_silence_begins_below_the_level_in_the_readme(clock, level, silent):
+    """A 1 kHz stereo sine reads its own peak level in LUFS."""
+    sine = 32767 * 10 ** (level / 20) * np.sin(2 * np.pi * 1000 * np.arange(4800) / 48000)
+    worker = StreamWorker("http://x", Settings(), clock=clock)
+    feed(worker, np.column_stack([sine, sine]).round().astype(np.int16), 12)
+    assert worker.analyzer.momentary == pytest.approx(level, abs=0.2)
+    assert (worker.reading().silent_sec > 10) == silent
+
+
 def test_threshold_change_applies_at_once(clock):
     worker = StreamWorker("http://x", Settings(silence_threshold_lufs=-20), clock=clock)
     faint = TONE // 40

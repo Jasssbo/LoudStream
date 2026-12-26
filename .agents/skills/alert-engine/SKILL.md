@@ -27,6 +27,7 @@ description: Rules for deciding when a stream is down, silent, unstable or recov
 - A drop starts when the problem began, not when it was recognised.
 - Reconnect waits (`_RECONNECT_SEC` in `retry_policy.py`) must fit several attempts inside `confirm_sec`, or the waiting itself causes alerts.
 - FFmpeg's own `reconnect` options stay off; they hide the drops that count as unstable.
+- Stations send song titles in Latin-1. Text beside the audio must never end a connection (`metadata_errors`).
 - After the PC slept, no confirmation time may be earned (`_forgive_gap`).
 - `Monitor` compares states instead of trusting single events, so a failed store or email enabled late still leads to a report.
 

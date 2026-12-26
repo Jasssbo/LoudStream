@@ -241,9 +241,11 @@ class StreamWorker:
         """Decode and measure until the connection ends."""
         cfg = self.settings
         try:
-            container = self._open(self.url, timeout=(_OPEN_TIMEOUT_SEC, _READ_TIMEOUT_SEC), options={
-                **_STREAM_OPTIONS, **ffmpeg_options(), "probesize": str(cfg.probesize),
-                "analyzeduration": str(cfg.analyzeduration)})
+            # Many stations send song titles in Latin-1. PyAV refuses those unless told otherwise.
+            container = self._open(
+                self.url, timeout=(_OPEN_TIMEOUT_SEC, _READ_TIMEOUT_SEC), metadata_errors="replace",
+                options={**_STREAM_OPTIONS, **ffmpeg_options(), "probesize": str(cfg.probesize),
+                         "analyzeduration": str(cfg.analyzeduration)})
         except av.ExitError as exc:
             raise TimeoutError("No audio stream found in time") from exc
         with container:

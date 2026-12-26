@@ -45,6 +45,8 @@ class ServiceClient:
         self._folder, self._start, self._clock = folder, start, clock
         self.connected = False
         self.started_service = False        # by this window, and not found running
+        self.began_monitoring = False       # by this window, and not only taken over
+        self.heard = False                  # what follows is known, though it may be out of date
         self.streams: dict[int, PresetStream] = {}
         self.settings: Settings | None = None       # None until they are known
         self.preset = ""
@@ -201,12 +203,12 @@ class ServiceClient:
         if state.streams is not None:
             self._displays = {i: d for i, d in self._displays.items() if i in state.streams}
             self.streams = state.streams
-        self.connected = self.was_connected = True
+        self.connected = self.was_connected = self.heard = True
 
     def _lost(self) -> None:
         if self.connected:
             self._status = "Monitoring was interrupted and is starting again"
-        self.connected, self.windows = False, 0
+        self.connected = False
         self._snapshots, self._displays = {}, {}
         # The numbers of the streams are no longer valid
         for command in [c for c in self._commands if c[0] in ("remove", "rename")]:
@@ -233,8 +235,10 @@ class ServiceClient:
         self._tries += 1
         self._may_start_at = now + min(2.0 ** self._tries, _SLOWEST_START_SEC)
         self._heard_at = now
+        again = self.was_connected or bool(alive)
+        self.began_monitoring = not again       # before the start: the window may be closing now
         try:
-            self._process = self._start(self.was_connected or bool(alive))
+            self._process = self._start(again)
             self.started_service = True
         except OSError as exc:
             log.error("The service could not be started: %s", exc)

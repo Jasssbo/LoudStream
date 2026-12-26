@@ -17,9 +17,10 @@ import LoudStream  # noqa: E402
 import LoudStreamHeadless  # noqa: E402
 from loudstream_core.alerts import State  # noqa: E402
 from loudstream_core.client import ServiceClient  # noqa: E402
+from loudstream_core.heartbeat import read_beat  # noqa: E402
 from loudstream_core.monitor import Monitor  # noqa: E402
 from loudstream_core.notifier import Notifier, smtp_config  # noqa: E402
-from loudstream_core.presets import PresetStream  # noqa: E402
+from loudstream_core.presets import MAX_STREAMS, PresetStream  # noqa: E402
 from loudstream_core.service import Service  # noqa: E402
 from loudstream_core.settings import Settings, SettingsStore  # noqa: E402
 from loudstream_core.store import AlertStore  # noqa: E402
@@ -262,6 +263,53 @@ def test_closing_one_of_two_windows_stops_nothing(app, make_window, monkeypatch)
     assert until(app, lambda: other._client.windows == 1 and other._client.connected)
 
 
+@pytest.fixture
+def unconnected(app, tmp_path, monkeypatch):
+    """A window that has not reached the service yet, or not any more."""
+    windows = []
+
+    def make(settings, answer=None, **state):
+        client = ServiceClient(tmp_path, lambda again: None)
+        for name, value in state.items():
+            setattr(client, name, value)
+        w = LoudStream.MainWindow(client, settings, SettingsStore(tmp_path / "settings.json"), tmp_path)
+        w.asked, w.stops = [], []
+        monkeypatch.setattr(QMessageBox, "question", lambda *a: w.asked.append(a[1])
+                            or QMessageBox.StandardButton[answer or pytest.fail("no reason to ask")])
+        monkeypatch.setattr(client, "close", lambda stop_service: w.stops.append(stop_service))
+        windows.append(w)
+        return w
+    yield make
+    for w in windows:
+        w.deleteLater()
+
+
+@pytest.mark.parametrize("settings", [{}, {"keep_running": True}, {"without_window": True}])
+def test_closing_before_the_service_was_reached_leaves_it_alone(unconnected, settings):
+    """It may be starting, busy or of a newer version. It used to be ended without a question."""
+    w = unconnected(Settings(**settings))
+    assert w.close() and w.stops == [False]
+
+
+@pytest.mark.parametrize("settings, answer, stops", [
+    ({}, None, True),
+    ({"keep_running": True}, "Yes", True),
+    ({"without_window": True}, "Yes", False),
+    ({"without_window": True}, "No", True)])
+def test_closing_while_the_own_service_starts(unconnected, settings, answer, stops):
+    w = unconnected(Settings(**settings), answer, began_monitoring=True)
+    assert w.close() and w.stops == [stops] and bool(w.asked) == bool(answer)
+
+
+def test_closing_during_an_interruption_remembers_the_others(app, make_window, monkeypatch):
+    w, _other = make_window(), make_window()
+    assert until(app, lambda: w._client.windows == 2)
+    monkeypatch.setattr(w._client, "_connect", lambda: (_ for _ in ()).throw(OSError("busy")))
+    monkeypatch.setattr(w._client, "_receive", lambda _: (_ for _ in ()).throw(OSError("busy")))
+    assert until(app, lambda: not w._client.connected)
+    assert w.close() and not w.service.stopped_by_user.is_set() and read_beat(w._preset_dir.parent) is None
+
+
 def test_pages_show_sixteen_streams_and_warn_about_the_others(app, make_window, station):
     streams = [PresetStream(str(i), f"{station.url}?{i}") for i in range(17)]
     w = make_window(Settings(alert_confirm_seconds=10),
@@ -290,7 +338,9 @@ def test_overview_shows_every_stream_and_the_details_of_one(app, make_window, st
         PresetStream("Rock & Roll", "http://127.0.0.1:1/x")])
     tiles, ids = w._overview.tiles, list(w._streams)
     assert w._cards == {} and until(app, lambda: all(tiles[i].isVisible() for i in ids))
-    assert until(app, lambda: GREEN in tiles[ids[0]].styleSheet() and RED in tiles[ids[20]].styleSheet())
+    assert until(app, lambda: tiles[ids[0]].color == GREEN and tiles[ids[20]].color == RED)
+    assert until(app, lambda: tiles[ids[0]].value.startswith("-") and tiles[ids[0]].level > 0)
+    assert tiles[ids[20]].value == "DOWN" and tiles[ids[20]].level == 0
     assert tiles[ids[0]].text() == "Radio 0" and tiles[ids[20]].text() == "⚠ Rock && Roll"
     assert w._drawn == set()        # no curves, no computing time
 
@@ -302,11 +352,22 @@ def test_overview_shows_every_stream_and_the_details_of_one(app, make_window, st
     assert w._overview.card is None
     tiles[ids[4]].click()
     w._client.remove(ids[4])        # e.g. by another window
+    removed = tiles[ids[4]]
     assert until(app, lambda: ids[4] not in w._overview.tiles)
+    assert removed.isHidden()
     assert w._overview.card is None and ids[3] in w.service.streams and len(w._overview.tiles) == 20
 
     w._switch_view(False)
     assert len(w._cards) == 16 and not w._overview.isVisible()
+
+
+def test_overview_of_all_streams_fits_the_smallest_window(app, make_window):
+    w = make_window(overview=True, streams=[
+        PresetStream(f"Radio {i}", f"http://127.0.0.1:1/{i}") for i in range(MAX_STREAMS)])
+    w.resize(w.minimumSize())
+    bar = w._overview._scroll.verticalScrollBar()
+    assert until(app, lambda: w._overview.tiles[1].isVisible() and w._overview.tiles[1].width() >= 110)
+    assert len(w._overview.tiles) == 124 and until(app, lambda: bar.maximum() == 0)
 
 
 def test_two_windows_show_the_same_streams(app, make_window, station):
@@ -337,16 +398,16 @@ def test_window_opened_with_another_preset_asks_first(app, make_window, monkeypa
 def test_lost_service_does_not_look_good(app, make_window, station, monkeypatch, tmp_path):
     w = make_window(overview=True, streams=[PresetStream("A", station.url)])
     [tile] = w._overview.tiles.values()
-    assert until(app, lambda: GREEN in tile.styleSheet())
+    assert until(app, lambda: tile.color == GREEN)
     monkeypatch.setattr(w._client, "_start", lambda again: (_ for _ in ()).throw(OSError("no file")))
     service, monitor = w.service, w.service._monitor
     service.close()
     monkeypatch.setattr(service, "_answer", lambda *a: (_ for _ in ()).throw(OSError("crashed")))
-    assert until(app, lambda: GREEN not in tile.styleSheet() and "⚠" in w._mail_status.text())
+    assert until(app, lambda: tile.color != GREEN and not tile.value and "⚠" in w._mail_status.text())
     monitor.stop()
 
     make_window.service(Settings(), streams=[PresetStream("A", station.url)])
-    assert until(app, lambda: w._client.connected and GREEN in w._overview.tiles[1].styleSheet())
+    assert until(app, lambda: w._client.connected and w._overview.tiles[1].color == GREEN)
 
 
 def test_garbage_is_collected_by_the_thread_of_the_window(app):

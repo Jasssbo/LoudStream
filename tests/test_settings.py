@@ -81,6 +81,32 @@ def test_window_repairs_a_damaged_file(path):
     assert after.load() == good and after.warnings == []
 
 
+@pytest.mark.parametrize("repair", [True, False])
+def test_missing_file_does_not_turn_the_emails_off(path, repair):
+    good = Settings(smtp_enabled=True, smtp_host="mail.radio.it", smtp_pass="secret")
+    SettingsStore(path).save(good)
+    path.unlink()
+    store = SettingsStore(path)
+    assert store.load(repair=repair) == good and store.usable
+    assert "missing" in store.warnings[0] and path.exists() == repair
+
+
+def test_repair_on_a_full_disk_loses_nothing(path, monkeypatch):
+    """The damaged file was moved away and not replaced, and the next start knew nothing."""
+    good = Settings(smtp_enabled=True, smtp_host="mail.radio.it")
+    SettingsStore(path).save(good)
+    path.write_text("{typing err")
+    with monkeypatch.context() as full:
+        full.setattr(settings, "write_atomic", lambda *a: (_ for _ in ()).throw(OSError(28, "disk full")))
+        store = SettingsStore(path)
+        assert store.load() == good
+        [backup] = path.parent.glob("*.bak")
+        assert backup.name in store.warnings[0]
+        again = SettingsStore(path)
+        assert again.load() == good and again.warnings
+    assert SettingsStore(path).load() == good and SettingsStore(path).load() == good and path.exists()
+
+
 def test_change_by_hand_is_the_last_good_one_too(path):
     SettingsStore(path).save(Settings(smtp_host="old"))
     path.write_text(path.read_text().replace('"old"', '"new"'))

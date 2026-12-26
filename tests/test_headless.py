@@ -191,6 +191,35 @@ def test_program_without_a_window_needs_no_qt():
     subprocess.run([sys.executable, "-c", code], check=True, cwd=os.path.dirname(LoudStreamHeadless.__file__))
 
 
+def test_removed_streams_stay_removed(tmp_path):
+    session = LoudStreamHeadless.Session(tmp_path / SESSION_FILE)
+    session.save([])        # nothing could be loaded: that is no decision of the user
+    assert not (tmp_path / SESSION_FILE).exists()
+    session.save([PresetStream("A", "http://a/1")])
+    session.save([])
+    for command in (launch.command(tmp_path, headless=True), launch.service_for_window(tmp_path, None, True)):
+        assert command[command.index("--preset") + 1] == str(tmp_path / SESSION_FILE)
+    assert LoudStreamHeadless.read_streams(tmp_path, str(tmp_path / SESSION_FILE))[0].streams == []
+    (tmp_path / SESSION_FILE).write_text("")        # damaged, not emptied
+    assert "--preset" not in launch.command(tmp_path, headless=True)
+
+
+def test_emptied_list_is_no_reason_to_end(home, start, station):
+    """The watchdog would start it again and again, and report that monitoring has stopped."""
+    save_preset(home / SESSION_FILE, [])
+    process = start("--preset", str(home / SESSION_FILE))
+    assert wait_for(lambda: is_owner(home, process), 30)
+    client = ServiceClient(home, lambda again: pytest.fail("there is a service"))
+    client.open()
+    try:
+        assert wait_for(lambda: client.connected, 10) and client.streams == {}
+        client.add([PresetStream("Radio", station.url)])
+        assert wait_for(lambda: load_preset(home / SESSION_FILE).streams, 10)
+    finally:
+        client.close(stop_service=True)
+    assert process.wait(20) == 0
+
+
 def test_command_opens_the_last_streams(tmp_path):
     assert "--preset" not in launch.command(tmp_path, headless=True)
     save_preset(tmp_path / SESSION_FILE, [PresetStream("A", "http://a/1")])

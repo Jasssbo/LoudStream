@@ -248,3 +248,34 @@ def test_strange_answer_to_the_retry_question_does_not_end_monitoring(serve, ans
         assert wait_for(lambda: worker.reading().connected)
     finally:
         worker.stop()
+
+
+@pytest.mark.parametrize("song, station_name", [
+    (b"COSA HAI MESSO NEL CAFFE\xb4", "Radio"),
+    (b"Pop", "Citt\xe0 FM"),           # HTTP headers are sent in Latin-1
+])
+def test_text_in_an_old_encoding_does_not_refuse_the_stream(serve, song, station_name):
+    """An accent in Latin-1 made the station look down for as long as the song lasted."""
+    audio, asked = encode("libmp3lame", "mp3", 3), []
+    title = b"StreamTitle='" + song + b"';"
+    title += bytes(-len(title) % 16)
+
+    def answer(request):
+        asked.append(request.headers["Icy-MetaData"])
+        request.send_response(200)
+        request.send_header("Content-Type", "audio/mpeg")
+        request.send_header("icy-metaint", "4000")
+        request.send_header("icy-name", station_name)
+        request.end_headers()
+        for i in range(200):
+            at = i * 4000 % (len(audio) - 4000)
+            request.wfile.write(audio[at:at + 4000] + bytes([len(title) // 16]) + title)
+            time.sleep(0.05)
+
+    worker = StreamWorker(serve(answer), Settings())
+    worker.start()
+    try:
+        assert wait_for(lambda: worker.reading().loud_total > 1), worker.error
+    finally:
+        worker.stop()
+    assert asked == ["1"]       # the server sent the title because it was asked to

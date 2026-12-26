@@ -50,6 +50,11 @@ pg.setConfigOptions(antialias=False)  # too slow for 16 cards
 WAVEFORM_X = np.arange(WAVEFORM_HISTORY, dtype=np.float32)  # shared by all cards
 
 
+def bar_share(lufs: float) -> float:
+    """How far a loudness bar is filled: 0 at -60 LUFS, 1 at -6 LUFS."""
+    return max(0.0, min(1.0, (lufs + 60) / 54))
+
+
 class StreamCard(QFrame):
     """Shows the snapshot of one stream. All decisions are taken by the service."""
 
@@ -477,7 +482,7 @@ class StreamCard(QFrame):
                 self._set_label(self._corr_label, f"⚠ NO {snap.dead_channel.upper()}", YELLOW)
             else:
                 self._set_label(self._corr_label, f"Φ {corr:+.2f}", corr_color)
-            self._lufs_bar.setValue(int(max(0, min(100, (lufs + 60) / 54 * 100))))
+            self._lufs_bar.setValue(int(100 * bar_share(lufs)))
             self._lufs_label.setToolTip(
                 "Unstable: this stream keeps going up and down" if snap.state is State.UNSTABLE else
                 "Short-term loudness (3 s)\n"

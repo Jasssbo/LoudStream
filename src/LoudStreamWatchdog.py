@@ -24,6 +24,7 @@ class Program:
     def __init__(self, data_dir: Path):
         self._data_dir = data_dir
         self._process: subprocess.Popen | None = None
+        self._before = 0        # who monitored when it was started
 
     def command(self) -> list[str]:
         """The window only if the user expects one after a login. Later, an open window is still there."""
@@ -33,10 +34,18 @@ class Program:
         return launch.command(self._data_dir, headless=crashed or settings.without_window)
 
     def start(self) -> None:
-        self._process = launch.start(self.command())
+        command, beat = self.command(), read_beat(self._data_dir)
+        self._before = beat.pid if beat and not beat.closed else 0
+        self._process = launch.start(command)
 
     def kill(self, pid: int) -> bool:
+        """End ``pid``, which monitored last. What was started here may only be the window of it."""
         process, self._process = self._process, None
+        if process and process.pid != pid:
+            if IS_WINDOWS and pid > 0 and self._kill_other(pid):
+                return True
+            if pid != self._before:
+                return False        # it did begin to monitor: a window that is still open goes on
         if process and process.poll() is None:
             process.kill()
             process.wait(10)

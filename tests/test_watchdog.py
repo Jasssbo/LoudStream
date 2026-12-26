@@ -209,6 +209,49 @@ def test_program_is_really_ended(tmp_path, monkeypatch):
     assert not program.kill(0)
 
 
+@pytest.fixture
+def pair(tmp_path, monkeypatch):
+    """The watchdog has opened a window, and the window has started the monitoring."""
+    import subprocess
+    sleeping = [sys.executable, "-c", "import time; time.sleep(60)"]
+    program = LoudStreamWatchdog.Program(tmp_path)
+    monkeypatch.setattr(program, "command", lambda: sleeping)
+    program.start()
+    window, service = program._process, subprocess.Popen(sleeping)
+
+    def kill_other(pid):
+        if pid != service.pid or service.poll() is not None:
+            return False
+        service.kill()
+        service.wait()
+        return True
+    monkeypatch.setattr(LoudStreamWatchdog, "IS_WINDOWS", True)
+    monkeypatch.setattr(program, "_kill_other", kill_other)
+    yield program, window, service
+    for process in (window, service):
+        process.kill()
+        process.wait()
+
+
+def test_monitoring_that_hangs_is_ended_and_not_its_window(pair):
+    program, window, service = pair
+    assert program.kill(service.pid)
+    assert service.poll() is not None and window.poll() is None
+
+
+def test_window_goes_on_if_its_monitoring_has_just_ended(pair):
+    program, window, service = pair
+    service.kill()
+    service.wait()
+    assert not program.kill(service.pid) and window.poll() is None
+
+
+def test_program_that_never_began_to_monitor_is_ended(pair):
+    """Or every try would open one more window."""
+    program, window, _ = pair
+    assert program.kill(0) and window.poll() is not None
+
+
 def test_another_program_with_the_same_number_is_not_ended(tmp_path):
     import subprocess
     other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])

@@ -9,11 +9,12 @@ What changes for the people who use LoudStream. The newest version is first.
 ### Can change what you see after the update
 - The certificates of HTTPS streams are verified. A station with an expired or self-signed one is now reported as down.
 - Alerts follow new rules: a problem is reported after 30 seconds without interruption (adjustable). The old "minutes of silence" setting is not converted.
+- Silence is now below -45 LUFS instead of -40, so quiet music causes fewer alerts. If you have saved your options before, your own value stays: change it in **Options → Silence threshold (LUFS)**.
 - Streams that refuse the connection are retried at most every 5 minutes, so a corrected one can take that long to return.
 
 ### New
 - Up to 124 streams instead of 16. **Meters** shows 16 on a page, and the page buttons warn about the others.
-- **Overview**: all streams on one screen as green, yellow and red tiles. A click shows the details.
+- **Overview**: all streams on one screen, each with its name, level and a small fader. A stream with a problem turns yellow or red. A click shows the details.
 - Monitoring is now a program of its own, `LoudStreamHeadless`. You can open several windows on the same streams, and a window that is closed or crashes does not interrupt it.
 - **Go on without a window**: monitoring goes on after the last window is closed, or on a PC without a screen.
 - Streams are received in separate processes. A crash while decoding one no longer ends LoudStream.
@@ -27,8 +28,9 @@ What changes for the people who use LoudStream. The newest version is first.
 
 ### Fixed
 - No repeated email after loading a preset again during an outage, or from several open LoudStream windows.
+- A song title or station name with an accent in an old encoding no longer makes a working stream look down.
 - A malformed answer from a server, a locked or full disk, or a damaged preset no longer stops the monitoring or the start.
-- A damaged or unreadable settings file no longer turns the emails off: the last good settings are used, and you are told.
+- A damaged, missing or unreadable settings file no longer turns the emails off: the last good settings are used, and you are told.
 - A receiver or email sender that dies or hangs is replaced.
 
 ### Security

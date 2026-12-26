@@ -221,6 +221,20 @@ def test_monitoring_that_was_stopped_is_not_started_by_an_open_window(starter, t
     assert started == [] and "stopped" in client.health.error
 
 
+def test_window_knows_whether_it_began_the_monitoring(starter, clock, tmp_path):
+    client, started = starter
+    client._provide_service()
+    assert started == [False] and client.began_monitoring
+
+
+def test_taking_over_is_not_beginning(starter, clock, tmp_path):
+    client, started = starter
+    Heartbeat(tmp_path, lambda: True, login_session()).beat()
+    clock.now += 61
+    client._provide_service()
+    assert started == [True] and not client.began_monitoring
+
+
 def test_first_start_ignores_that_loudstream_was_closed_before(starter, tmp_path):
     client, started = starter
     Heartbeat(tmp_path, lambda: True, login_session()).stop(closed_by_user=True)

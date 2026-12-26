@@ -966,11 +966,14 @@ class MainWindow(QMainWindow):
         self._refresh_all()
 
     def closeEvent(self, event):
+        client = self._client
+        # While there is no connection, what was heard last counts. A service that never answered is only
+        # ended by the window that began the monitoring: it may belong to others, or have no other window.
+        mine = client.windows <= 1 if client.heard else client.began_monitoring
         stop = False        # the monitoring, not only this window
-        others = self._client.windows > 1
-        if not self._session_ending and not others:
+        if mine and not self._session_ending:
             stop = True
-            if self._settings.without_window and self._streams:
+            if self._settings.without_window and (client.streams or not client.heard):
                 answer = QMessageBox.question(
                     self, "Close the window?",
                     "Go on monitoring without a window?\n\n"

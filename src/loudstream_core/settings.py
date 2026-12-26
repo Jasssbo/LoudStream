@@ -49,7 +49,7 @@ class Settings:
     email_body: str = "Stream URL: {stream_url}\nStream Name: {stream_name}\n\nIssue description:\n"
 
     silence_alerts_enabled: bool = True
-    silence_threshold_lufs: float = -40.0
+    silence_threshold_lufs: float = -45.0
     alert_confirm_seconds: int = 30
     alert_cooldown_mins: int = 60
     channel_alerts_enabled: bool = True     # one side of a stereo stream is silent
@@ -153,7 +153,13 @@ class SettingsStore:
             text = self._read()
             data = self._parse(text)
         except FileNotFoundError:
-            return settings
+            good = self._last_good()
+            if good is None:
+                return settings         # a new installation
+            if repair:
+                self._restore(good)
+            self._warn("The settings file is missing. The last good settings are in use. Please check them.")
+            text, data = good, self._parse(good)
         except (OSError, ValueError) as exc:
             fault = (f"The settings could not be read ({exc})" if isinstance(exc, OSError)
                      else f"The settings file is damaged ({exc})")
@@ -216,12 +222,19 @@ class SettingsStore:
         backup = self.path.with_name(f"{self.path.name}.{int(time.time())}.bak")
         try:
             os.replace(self.path, backup)
-            if good is not None:
-                write_atomic(self.path, good)
+        except OSError as exc:
+            log.error("The damaged settings file could not be moved away: %s", exc)
+            return ""
+        if good is not None:
+            self._restore(good)
+        return f" and has been kept as {backup.name}"
+
+    def _restore(self, good: str) -> None:
+        """If this fails, e.g. on a full disk, the next start finds the file missing and tries again."""
+        try:
+            write_atomic(self.path, good)
         except OSError as exc:
             log.error("The settings file could not be repaired: %s", exc)
-            return ""
-        return f" and has been kept as {backup.name}"
 
     def _apply(self, settings: Settings, data: dict) -> None:
         for f in fields(Settings):

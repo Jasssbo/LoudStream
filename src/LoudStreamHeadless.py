@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 
 from loudstream_core.heartbeat import Heartbeat, login_session, read_beat
+from loudstream_core.launch import has_session
 from loudstream_core.monitor import Monitor
 from loudstream_core.notifier import Notifier, smtp_config, split_recipients
 from loudstream_core.presets import PresetReport, PresetStream, find_preset, load_preset, save_preset
@@ -98,7 +99,7 @@ def send_waiting(settings: Settings, store: AlertStore) -> None:
 
 
 class Session:
-    """Remembers the streams for a restart. An empty list is not worth restoring."""
+    """Remembers the streams for a restart. The list is empty only if the user has removed all of them."""
 
     def __init__(self, path: Path):
         self._path = path
@@ -106,7 +107,7 @@ class Session:
         self._failed = False
 
     def save(self, streams: list[PresetStream]) -> None:
-        if not streams or streams == self._saved:
+        if streams == self._saved:      # also if there never were any, e.g. in an unreadable preset
             return
         try:
             save_preset(self._path, streams)
@@ -169,7 +170,7 @@ def run(data_dir: Path, preset: str | None, for_window: bool) -> int:
         log.warning("Alert emails are OFF in the settings: problems are only written to this log")
     if not for_window:
         tell_problems(problems, settings, store)
-        if not report.streams:
+        if not report.streams and not (preset == str(data_dir / SESSION_FILE) and has_session(data_dir)):
             log.critical("There is nothing to monitor. Put the streams in %s",
                          data_dir / "presets" / "Default.csv")
             send_waiting(settings, store)

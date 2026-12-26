@@ -20,7 +20,7 @@ Mostra forma d'onda, spettro, loudness short-term e correlazione stereo di ogni 
 - **Correlazione stereo**, forma d'onda e spettro logaritmico a 256 punti (20 Hz - 20 kHz).
 - **Allarmi per caduta, silenzio e instabilità** via email, descritti sotto.
 - **Ascolto** di ogni stream tramite `ffplay`.
-- **Panoramica** di tutti gli stream in una schermata, con riquadri verdi, gialli e rossi e i dettagli di uno stream a portata di clic.
+- **Panoramica** di tutti gli stream in una schermata: nome, livello e un piccolo fader per ciascuno, giallo o rosso se c'è un problema, con i dettagli di uno stream a portata di clic.
 - **Quante finestre vuoi, o nessuna**: il monitoraggio è un programma a sé, `LoudStreamHeadless`. Le finestre lo mostrano e lo comandano soltanto.
 - **Segreti negli indirizzi degli stream** (login, `?token=…` e simili) esclusi da email, log e finestra. Una chiave che fa parte del percorso non è riconoscibile.
 - **Password SMTP protetta**: DPAPI su Windows, portachiavi di sistema su Linux. Se nessuno dei due funziona, LoudStream chiede conferma prima di salvarla in chiaro.
@@ -54,7 +54,7 @@ Le finestre si collegano a lui e si possono aprire, chiudere o andare in crash s
 | Un canale stereo muto per 60 s mentre l'altro suona | Un'email "channel silent", e una quando entrambi sono tornati da 30 s |
 | Brevi interruzioni | Nulla; vengono scritte nel log |
 
-È un problema: stream disconnesso, connesso ma senza dati audio per 10 s, oppure sotto la soglia di silenzio (-40 LUFS) per 10 s. Le pause più brevi e i singoli click non contano. I 30 secondi partono dall'inizio del problema e si possono cambiare nelle opzioni.
+È un problema: stream disconnesso, connesso ma senza dati audio per 10 s, oppure sotto la soglia di silenzio (-45 LUFS) per 10 s. Le pause più brevi e i singoli click non contano. I 30 secondi partono dall'inizio del problema e si possono cambiare nelle opzioni.
 
 - Un canale è considerato muto se è almeno 30 dB sotto l'altro. Gli stream mono non sono interessati. Se una radio usa di proposito un solo canale, disattiva il controllo nelle opzioni; vale per tutti gli stream.
 - Le email restano su disco finché il server di posta non le accetta, vengono ritentate fino a 24 ore e sopravvivono a un riavvio.
@@ -257,7 +257,7 @@ L'installer autoinstallante verrà generato in `Windows/Output/`.
 | **Processore** | 2 core | 4 core oltre i 60 stream |
 | **Spazio su Disco** | ~200 MB | 500 MB |
 
-Misurato con 124 stream MP3 locali da 128 kbps su un processore per notebook del 2012 (Intel i5-3210M, 2 core, Linux): circa 1,3 dei suoi 4 thread e 0,9 GB senza finestra, un po' più memoria con la panoramica, 1,8 thread e 1,1 GB con i misuratori, tutto in tempo reale. HTTPS, AAC e bitrate più alti richiedono di più. La rete deve reggere il bitrate di tutti gli stream: 124 × 128 kbps sono 16 Mbit/s senza interruzione.
+Misurato con 124 stream MP3 locali da 128 kbps su un processore per notebook del 2012 (Intel i5-3210M, 2 core, Linux): circa 1,3 dei suoi 4 thread e 0,9 GB senza finestra, un po' più memoria e circa 0,1 thread con la panoramica, 1,8 thread e 1,1 GB con i misuratori, tutto in tempo reale. HTTPS, AAC e bitrate più alti richiedono di più. La rete deve reggere il bitrate di tutti gli stream: 124 × 128 kbps sono 16 Mbit/s senza interruzione.
 
 ---
 

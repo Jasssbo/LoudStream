@@ -16,8 +16,11 @@ EXE_NAMES = (WINDOW + _SUFFIX, HEADLESS + _SUFFIX)
 
 
 def has_session(data_dir: Path) -> bool:
+    """Also if the user has removed all streams. A damaged file does not look like that: it has no title."""
+    path = data_dir / SESSION_FILE
     try:
-        return bool(load_preset(data_dir / SESSION_FILE).streams)
+        report = load_preset(path)
+        return bool(report.streams) or (not report.problems and path.read_bytes().startswith(b"name,url"))
     except (OSError, ValueError):
         return False
 
@@ -29,7 +32,7 @@ def program(name: str, *arguments: str) -> list[str]:
 
 
 def command(data_dir: Path, headless: bool) -> list[str]:
-    """With the streams that were open last; without any, the program opens its default preset."""
+    """With the streams that were open last; if that is not known, the program opens its default preset."""
     session = ["--preset", str(data_dir / SESSION_FILE)] if has_session(data_dir) else []
     return program(HEADLESS if headless else WINDOW, *session)
 

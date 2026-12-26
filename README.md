@@ -19,7 +19,7 @@ It shows waveform, spectrum, short-term loudness and stereo correlation for each
 - **Short-term loudness** (3 s, LUFS) with ITU-R BS.1770 K-weighting, coloured against a selectable target (EBU R128, AES77, Spotify, YouTube and others).
 - **Stereo correlation**, waveform and a 256-point logarithmic spectrum (20 Hz to 20 kHz).
 - **Outage, silence and instability alerts** by email, described below.
-- **Overview** of all streams on one screen, as green, yellow and red tiles, with the details of a stream one click away.
+- **Overview** of all streams on one screen: name, level and a small fader for each, yellow or red if there is a problem, with the details of a stream one click away.
 - **Any number of windows, or none**: monitoring is a program of its own, `LoudStreamHeadless`. Windows only show and control it.
 - **Audio preview** of any stream through `ffplay`.
 - **Secrets in stream addresses** (logins, `?token=…` and similar) are left out of emails, logs and the window. A key that is part of the path cannot be recognised.
@@ -54,7 +54,7 @@ Windows connect to it and can be opened, closed or crash without interrupting th
 | One stereo channel silent for 60 s while the other has sound | One "channel silent" email, and one when both are back for 30 s |
 | Short glitches | Nothing; they are written to the log |
 
-A problem is: disconnected, connected without audio data for 10 s, or below the silence threshold (default -40 LUFS) for 10 s. Shorter pauses and single clicks do not count. The 30 seconds are counted from the start of the problem and can be changed in Options.
+A problem is: disconnected, connected without audio data for 10 s, or below the silence threshold (default -45 LUFS) for 10 s. Shorter pauses and single clicks do not count. The 30 seconds are counted from the start of the problem and can be changed in Options.
 
 - A channel counts as silent if it is at least 30 dB below the other one. Mono streams are not affected. If a station uses only one side on purpose, turn the check off in Options; it applies to all streams.
 - Emails are stored on disk until the mail server accepts them, retried for up to 24 hours, and survive a restart.
@@ -258,7 +258,7 @@ The installer will be generated in `Windows/Output/`.
 | **Processor** | 2 cores | 4 cores for more than 60 streams |
 | **Disk Space** | ~200 MB | 500 MB |
 
-Measured with 124 local MP3 streams of 128 kbps on a notebook processor of 2012 (Intel i5-3210M, 2 cores, Linux): about 1.3 of its 4 threads and 0.9 GB without a window, slightly more memory with the overview, 1.8 threads and 1.1 GB with the meters, all in real time. HTTPS, AAC and higher bitrates need more. The network must carry the bitrate of all streams: 124 × 128 kbps are 16 Mbit/s without interruption.
+Measured with 124 local MP3 streams of 128 kbps on a notebook processor of 2012 (Intel i5-3210M, 2 cores, Linux): about 1.3 of its 4 threads and 0.9 GB without a window, slightly more memory and about 0.1 threads with the overview, 1.8 threads and 1.1 GB with the meters, all in real time. HTTPS, AAC and higher bitrates need more. The network must carry the bitrate of all streams: 124 × 128 kbps are 16 Mbit/s without interruption.
 
 ---
 

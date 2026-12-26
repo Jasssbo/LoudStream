@@ -1,26 +1,29 @@
-"""All streams at a glance: a name on green, yellow or red. A click shows the details of one."""
+"""All streams at a glance: name, level and a colour for problems. A click shows the details of one."""
 
 import math
 from collections.abc import Callable
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QRectF, Qt
+from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import QGridLayout, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
-from loudstream_core.alerts import State
+from loudstream_core.alerts import Problem, State
 from loudstream_core.monitor import StreamSnapshot
 from loudstream_core.presets import PresetStream
 from loudstream_core.privacy import hide_secrets
+from loudstream_core.standards import NO_SIGNAL_LUFS
 
-from .stream_card import StreamCard
-from .theme import ACCENT, BG_DARK, GRAY, GREEN, RED, TEXT, YELLOW
+from .stream_card import StreamCard, bar_share
+from .theme import ACCENT, BG_CARD2, GRAY, GREEN, RED, TEXT, YELLOW
 
 _TILE_SHAPE = 4.0       # width : height that looks best
 _MIN_WIDTH, _MIN_HEIGHT = 110, 24
 _DETAIL_HEIGHT = 260
+_PROBLEM_WORDS = {Problem.DISCONNECTED: "DOWN", Problem.STALLED: "STALL", Problem.SILENCE: "SILENT"}
 
 
 def tile_look(snapshot: StreamSnapshot | None) -> tuple[str, str, str]:
-    """(sign, background, meaning). The sign is for those who cannot tell the colours apart."""
+    """(sign, colour, meaning). The sign is for those who cannot tell the colours apart."""
     if snapshot is None:
         return "", GRAY, "No data"
     if snapshot.state is State.DOWN:
@@ -34,37 +37,83 @@ def tile_look(snapshot: StreamSnapshot | None) -> tuple[str, str, str]:
     return "", GREEN, "On air"
 
 
+def tile_level(snapshot: StreamSnapshot | None) -> tuple[str, float]:
+    """(what is written, how far the fader is up). An old level is never shown for a stream without audio."""
+    if snapshot is None:
+        return "", 0.0
+    if snapshot.problem:
+        return _PROBLEM_WORDS[snapshot.problem], 0.0
+    lufs = round(snapshot.levels.short_term_lufs)       # smaller steps would only be painted more often
+    return (str(lufs) if lufs > NO_SIGNAL_LUFS else "–"), bar_share(lufs)
+
+
 class Tile(QPushButton):
+    """The name, the level and a fader. A problem colours all of it, so that it is found among 124."""
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumSize(_MIN_WIDTH, _MIN_HEIGHT)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self._name, self._look = "", None
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+        self.color, self.value, self.level = GRAY, "", 0.0
+        self._name, self._chosen = "", False
+        self._look = None
 
     def show_stream(self, stream: PresetStream, snapshot: StreamSnapshot | None, chosen: bool) -> None:
         sign, color, meaning = tile_look(snapshot)
+        value, level = tile_level(snapshot)
         address = hide_secrets(stream.url)
-        look = (sign + (stream.name or address.partition("://")[2]), color, chosen)
-        self.setToolTip(f"{stream.name or address}\n{meaning}")
+        name = sign + (stream.name or address.partition("://")[2])
+        look = (name, color, value, level, chosen, meaning, address)
         if look == self._look:
-            return      # restyling is expensive
-        self._look, self._name = look, look[0]
-        ink = TEXT if color == GRAY else "#000000"
-        border = f"3px solid {ACCENT}" if chosen else f"1px solid {BG_DARK}"
-        self.setStyleSheet(
-            f"QPushButton {{ background: {color}; color: {ink}; border: {border}; border-radius: 4px;"
-            " padding: 0 6px; font-size: 13px; font-weight: bold; }"
-            f"QPushButton:hover {{ background: {color}; border: 2px solid {TEXT}; }}")
-        self._fit()
+            return      # painting 124 tiles without need costs time
+        self._look = look
+        self._name, self.color, self.value, self.level, self._chosen = name, color, value, level, chosen
+        self.setText(name.replace("&", "&&"))       # not painted, but read by screen readers
+        loudness = f", {value} LUFS (short-term)" if snapshot and not snapshot.problem and level else ""
+        self.setToolTip(f"{stream.name or address}\n{meaning}{loudness}")
+        self.update()
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._fit()
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        good = self.color == GREEN
+        ink = QColor(TEXT if self.color in (GREEN, GRAY) else "#000000")
+        border, width = (ACCENT, 3) if self._chosen else (TEXT, 2) if self.underMouse() or self.hasFocus() \
+            else (GRAY, 1)
+        half = width / 2
+        painter.setPen(QPen(QColor(border), width))
+        painter.setBrush(QColor(BG_CARD2 if good else self.color))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(half, half, -half, -half), 4, 4)
 
-    def _fit(self) -> None:
-        room = max(20, self.width() - 18)
-        text = self.fontMetrics().elidedText(self._name, Qt.TextElideMode.ElideRight, room)
-        self.setText(text.replace("&", "&&"))
+        thick = max(3.0, min(10.0, self.height() * 0.14))
+        track = QRectF(7, self.height() - thick - 4, self.width() - 14, thick)
+        font = painter.font()
+        font.setBold(True)
+        font.setPixelSize(int(max(12, min(16, self.height() * 0.4))))
+        painter.setFont(font)
+        painter.setPen(ink)
+        words = QRectF(track.left(), 1, track.width(), track.top() - 1)
+        room = track.width()
+        if self.value:
+            painter.drawText(words, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, self.value)
+            room -= painter.fontMetrics().horizontalAdvance(self.value) + 6
+        font.setBold(not good)
+        painter.setFont(font)
+        painter.drawText(words, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                         painter.fontMetrics().elidedText(self._name, Qt.TextElideMode.ElideRight, int(room)))
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        faint = QColor(ink)
+        faint.setAlpha(50)
+        painter.setBrush(faint)
+        painter.drawRect(track)
+        if self.level:
+            painter.setBrush(QColor(GREEN) if good else ink)
+            painter.drawRect(QRectF(track.left(), track.top(), track.width() * self.level, thick))
+            painter.setBrush(ink)       # the knob
+            painter.drawRect(QRectF(track.left() + (track.width() - 3) * self.level, track.top() - 2, 3,
+                                    thick + 4))
 
 
 class Overview(QWidget):
@@ -99,7 +148,9 @@ class Overview(QWidget):
         if self.card and self.chosen not in stream_ids:
             self.choose(None)
         for gone in self.tiles.keys() - set(stream_ids):
-            self.tiles.pop(gone).deleteLater()
+            tile = self.tiles.pop(gone)
+            tile.hide()         # it is deleted a moment later
+            tile.deleteLater()
         for stream_id in stream_ids:
             if stream_id not in self.tiles:
                 tile = Tile()
