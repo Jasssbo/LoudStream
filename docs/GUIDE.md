@@ -26,7 +26,7 @@ Radio Two,https://stream.example.com/two.aac,
 
 Files saved by Excel with `;` work too. LoudStream tells you about every row it cannot use.
 
-**See them all:** press **▦ Overview**. Every stream is a tile with its name, its short-term loudness in LUFS and a small fader from -60 to -6. A dark tile with a green fader is on air, red with `⚠` is down or unstable, yellow with `?` has a problem that is not confirmed yet or one silent channel, grey is not monitored right now. Click a tile for the waveform, the reason and the song title. The title is what the station sends beside the audio, and follows each new song within a few seconds.
+**See them all:** press **▦ Overview**. Every stream is a tile with its name, its short-term loudness in LUFS and a small fader from -60 to -6. A dark tile with a green fader is on air, red with `⚠` is down or unstable, yellow with `?` has a problem that is not confirmed yet or one silent channel, grey is not monitored right now. Click a tile for the waveform (left), the spectrum (right), the reason and the song title. The title is what the station sends beside the audio, and follows each new song within a few seconds.
 
 **See the details:** press **▤ Meters**. It shows 16 streams at a time; choose the others with the page buttons, or with Page Up and Page Down. A red button with `⚠ 2` means that two streams on that page are down or unstable.
 

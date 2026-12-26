@@ -8,6 +8,8 @@ import pyqtgraph as pg
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
+    QWIDGETSIZE_MAX,
+    QBoxLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -204,7 +206,10 @@ class StreamCard(QFrame):
         pen_r = pg.mkPen(color=CHANNEL_R, width=1)
         self._curve_l = self._plot.plot([], [], pen=pen_l)
         self._curve_r = self._plot.plot([], [], pen=pen_r)
-        root.addWidget(self._plot, 1)
+        self._curves = QBoxLayout(QBoxLayout.Direction.TopToBottom)
+        self._curves.setSpacing(root.spacing())
+        self._curves.addWidget(self._plot, 1)
+        root.addLayout(self._curves, 1)
 
         # ── Spectrum Analyzer ─────────────────────────────────────────────────
         self._spectrum_plot = pg.PlotWidget(background=BG_CARD2)
@@ -240,7 +245,7 @@ class StreamCard(QFrame):
         pen_spec_r = pg.mkPen(color=CHANNEL_R, width=1.5)
         self._spectrum_curve_l = self._spectrum_plot.plot([], [], pen=pen_spec_l)
         self._spectrum_curve_r = self._spectrum_plot.plot([], [], pen=pen_spec_r)
-        root.addWidget(self._spectrum_plot)
+        self._curves.addWidget(self._spectrum_plot)
 
         # ── Loudness and phase ────────────────────────────────────────────────
         meter_row = QHBoxLayout()
@@ -289,6 +294,15 @@ class StreamCard(QFrame):
             f"background: transparent; border: none; color: {TEXT}; font-size: 12px;")
         self.song_line.hide()
         root.addWidget(self.song_line)
+
+    def show_as_details(self):
+        """One card as wide as the window: waveform on the left, spectrum on the right."""
+        self._curves.setDirection(QBoxLayout.Direction.LeftToRight)
+        self._curves.setStretchFactor(self._spectrum_plot, 1)
+        self._spectrum_plot.setMaximumHeight(QWIDGETSIZE_MAX)
+        self._spectrum_plot.getPlotItem().getAxis("left").setTicks(
+            [[(db, str(db)) for db in (-60, -40, -20)]])
+        self.song_line.show()
 
     @staticmethod
     def _name_style(color: str) -> str:

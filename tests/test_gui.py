@@ -374,6 +374,18 @@ def test_details_show_the_current_song(app, make_window, serve):
     assert until(app, lambda: line.text() == "Song: SECOND")
 
 
+def test_details_show_waveform_and_spectrum_side_by_side(app, make_window, station):
+    w = make_window(overview=True, streams=[PresetStream("Radio", station.url)])
+    [stream_id] = w._streams
+    w._overview.tiles[stream_id].click()
+    wave, spectrum = w._overview.card._plot, w._overview.card._spectrum_plot
+    for size in (w.minimumSize(), w.minimumSize() * 1.5):
+        w.resize(size)
+        assert until(app, lambda: abs(wave.width() - spectrum.width()) <= 1 < wave.width() - 400)
+        assert wave.geometry().right() < spectrum.x()
+        assert wave.y() == spectrum.y() and wave.height() == spectrum.height() > 100
+
+
 def test_overview_of_all_streams_fits_the_smallest_window(app, make_window):
     w = make_window(overview=True, streams=[
         PresetStream(f"Radio {i}", f"http://127.0.0.1:1/{i}") for i in range(MAX_STREAMS)])
